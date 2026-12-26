@@ -1,0 +1,177 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell || 'bash' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: uartx-linux-amd64
+            os: ubuntu-24.04
+            cc: gcc
+            static: 1
+            run_tests: true
+          - artifact: uartx-linux-arm64
+            os: ubuntu-24.04-arm
+            cc: gcc
+            static: 1
+            run_tests: true
+          - artifact: uartx-linux-riscv64
+            os: ubuntu-24.04
+            cc: riscv64-linux-gnu-gcc
+            static: 1
+            install_deps: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+            run_tests: false
+          - artifact: uartx-darwin-arm64
+            os: macos-15
+            cc: clang
+            static: 0
+            run_tests: true
+          - artifact: uartx-darwin-amd64
+            os: macos-15
+            cc: clang
+            static: 0
+            extra_cflags: -arch x86_64
+            extra_ldflags: -arch x86_64
+            run_tests: false
+          - artifact: uartx-windows-amd64.exe
+            os: windows-latest
+            shell: msys2 {0}
+            cc: gcc
+            static: 1
+            run_tests: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            make
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-ccache
+
+      - name: Install cross-compiler (Linux RISC-V)
+        if: matrix.install_deps != ''
+        run: ${{ matrix.install_deps }}
+
+      - name: Setup ccache (POSIX)
+        if: matrix.os != 'windows-latest'
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ccache-${{ matrix.artifact }}
+          max-size: 200M
+          save: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Cache ccache (Windows MSYS2)
+        if: matrix.os == 'windows-latest'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache-win
+          key: ccache-${{ matrix.artifact }}-${{ hashFiles('Makefile', 'include/**/*.h') }}
+          restore-keys: ccache-${{ matrix.artifact }}-
+
+      - name: Configure Windows ccache
+        if: matrix.os == 'windows-latest'
+        run: |
+          mkdir -p "$(cygpath -u "$RUNNER_TEMP")/ccache-win"
+          echo "CCACHE_DIR=$(cygpath -u "$RUNNER_TEMP")/ccache-win" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=200M" >> "$GITHUB_ENV"
+          ccache -z
+
+      - name: Build release
+        run: |
+          make release \
+            CC="${{ matrix.cc }}" \
+            STATIC="${{ matrix.static }}" \
+            EXTRA_CFLAGS="${{ matrix.extra_cflags }}" \
+            EXTRA_LDFLAGS="${{ matrix.extra_ldflags }}"
+          mkdir -p dist
+          if [ -f build/uartx.exe ]; then
+            cp build/uartx.exe "dist/${{ matrix.artifact }}"
+          else
+            cp build/uartx "dist/${{ matrix.artifact }}"
+          fi
+          if [ "${{ matrix.os }}" != "windows-latest" ]; then
+            file "dist/${{ matrix.artifact }}" || true
+          fi
+          ls -lh "dist/${{ matrix.artifact }}"
+
+      - name: Run unit & E2E tests
+        if: matrix.run_tests
+        run: |
+          make test \
+            CC="${{ matrix.cc }}" \
+            STATIC="${{ matrix.static }}" \
+            EXTRA_CFLAGS="${{ matrix.extra_cflags }}" \
+            EXTRA_LDFLAGS="${{ matrix.extra_ldflags }}"
+
+      - name: Smoke test binary
+        if: matrix.os == 'windows-latest' || matrix.artifact == 'uartx-linux-amd64' || matrix.artifact == 'uartx-linux-arm64' || matrix.artifact == 'uartx-darwin-arm64'
+        run: |
+          ./dist/${{ matrix.artifact }} version
+          ./dist/${{ matrix.artifact }} --help
+
+      - name: Show ccache stats
+        if: always()
+        run: ccache -s || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum uartx-* | tee SHA256SUMS.txt
+          ls -lh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/uartx-*
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true

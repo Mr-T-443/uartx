@@ -3,17 +3,14 @@ ifeq ($(shell command -v $(CC) 2>/dev/null),)
 $(error C compiler '$(CC)' not found. Install gcc or clang.)
 endif
 
-CCACHE ?= $(shell command -v ccache 2>/dev/null)
-ZIG    ?= $(shell command -v zig 2>/dev/null)
+UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
+IS_CLANG := $(shell $(CC) --version 2>/dev/null | grep -qi clang && echo 1 || echo 0)
+
+CCACHE  ?= $(shell command -v ccache 2>/dev/null)
+ZIG     ?= $(shell command -v zig 2>/dev/null)
 USE_ZIG ?= 0
 STATIC  ?= 0
 DIST    := build/dist
-
-ifeq ($(STATIC),1)
-STATIC_FLAG := -static
-else
-STATIC_FLAG :=
-endif
 
 ifdef CCACHE
 CC_WRAP := $(CCACHE) $(CC)
@@ -21,20 +18,42 @@ else
 CC_WRAP := $(CC)
 endif
 
+ifeq ($(IS_CLANG),1)
+LTO_FLAG := -flto
+else
+LTO_FLAG := -flto=auto
+endif
+
+ifeq ($(UNAME_S),Darwin)
+GC_LDFLAGS   := -Wl,-dead_strip
+OS_LIBS      := -lm
+STATIC_FLAG  :=
+else ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)))
+GC_LDFLAGS   := -Wl,--gc-sections
+OS_LIBS      := -lm -lws2_32 -lsetupapi -lcfgmgr32
+STATIC_FLAG  := $(if $(filter 1,$(STATIC)),-static,)
+else
+GC_LDFLAGS   := -Wl,--gc-sections
+OS_LIBS      := -lm
+STATIC_FLAG  := $(if $(filter 1,$(STATIC)),-static,)
+endif
+
 TARGET      := build/uartx
 DEBUG_BIN   := build/uartx-debug
 TEST_BIN    := build/test_core
 BENCH_BIN   := build/bench_uartx
 PGO_DIR     := build/pgo-data
+OBJ_REL_DIR := build/obj/rel
+OBJ_DBG_DIR := build/obj/dbg
 
 PREFIX      ?= /usr/local
 BINDIR      := $(PREFIX)/bin
 
 CFLAGS_BASE := -std=c11 -Iinclude -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion
-CFLAGS_REL  := $(CFLAGS_BASE) -O3 -flto=auto -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections
-LDFLAGS_REL := -O3 -flto=auto -Wl,--gc-sections $(STATIC_FLAG) -lm
-CFLAGS_DBG  := $(CFLAGS_BASE) -O0 -g3 -fsanitize=address,undefined -fno-omit-frame-pointer
-LDFLAGS_DBG := -fsanitize=address,undefined -lm
+CFLAGS_REL  := $(CFLAGS_BASE) -O3 $(LTO_FLAG) -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections $(EXTRA_CFLAGS)
+LDFLAGS_REL := -O3 $(LTO_FLAG) $(GC_LDFLAGS) $(STATIC_FLAG) $(EXTRA_LDFLAGS) $(OS_LIBS)
+CFLAGS_DBG  := $(CFLAGS_BASE) -O0 -g3 -fsanitize=address,undefined -fno-omit-frame-pointer $(EXTRA_CFLAGS)
+LDFLAGS_DBG := -fsanitize=address,undefined $(EXTRA_LDFLAGS) $(OS_LIBS)
 
 LIB_SRCS := \
 	src/types.c \
@@ -52,7 +71,11 @@ LIB_SRCS := \
 	src/mcp.c \
 	src/cli.c
 
-APP_SRCS := $(LIB_SRCS) src/main.c
+APP_SRCS     := $(LIB_SRCS) src/main.c
+APP_REL_OBJS := $(patsubst src/%.c,$(OBJ_REL_DIR)/%.o,$(APP_SRCS))
+APP_DBG_OBJS := $(patsubst src/%.c,$(OBJ_DBG_DIR)/%.o,$(APP_SRCS))
+LIB_REL_OBJS := $(patsubst src/%.c,$(OBJ_REL_DIR)/%.o,$(LIB_SRCS))
+LIB_DBG_OBJS := $(patsubst src/%.c,$(OBJ_DBG_DIR)/%.o,$(LIB_SRCS))
 
 .PHONY: all run debug release kill download install uninstall test clean audit bench pgo cross
 
@@ -61,11 +84,19 @@ all: release
 build:
 	@mkdir -p build
 
-release: build
-	$(CC_WRAP) $(CFLAGS_REL) $(APP_SRCS) -o $(TARGET) $(LDFLAGS_REL)
+$(OBJ_REL_DIR)/%.o: src/%.c
+	@mkdir -p $(OBJ_REL_DIR)
+	$(CC_WRAP) $(CFLAGS_REL) -c $< -o $@
 
-debug: build
-	$(CC_WRAP) $(CFLAGS_DBG) $(APP_SRCS) -o $(DEBUG_BIN) $(LDFLAGS_DBG)
+$(OBJ_DBG_DIR)/%.o: src/%.c
+	@mkdir -p $(OBJ_DBG_DIR)
+	$(CC_WRAP) $(CFLAGS_DBG) -c $< -o $@
+
+release: $(APP_REL_OBJS)
+	$(CC) $(APP_REL_OBJS) -o $(TARGET) $(LDFLAGS_REL)
+
+debug: $(APP_DBG_OBJS)
+	$(CC) $(APP_DBG_OBJS) -o $(DEBUG_BIN) $(LDFLAGS_DBG)
 	./$(DEBUG_BIN) --help >/dev/null
 
 run: release
@@ -85,13 +116,15 @@ install: release
 uninstall: kill
 	rm -f "$(DESTDIR)$(BINDIR)/uartx"
 
-test: build release
-	$(CC) $(CFLAGS_DBG) $(LIB_SRCS) tests/test_core.c -o $(TEST_BIN) $(LDFLAGS_DBG)
+test: build release $(LIB_DBG_OBJS)
+	$(CC_WRAP) $(CFLAGS_DBG) -c tests/test_core.c -o $(OBJ_DBG_DIR)/test_core.o
+	$(CC) $(LIB_DBG_OBJS) $(OBJ_DBG_DIR)/test_core.o -o $(TEST_BIN) $(LDFLAGS_DBG)
 	./$(TEST_BIN)
 	python3 tests/test_e2e.py ./$(TARGET)
 
-bench: build release
-	$(CC) $(CFLAGS_REL) $(LIB_SRCS) bench/bench_uartx.c -o $(BENCH_BIN) $(LDFLAGS_REL)
+bench: build release $(LIB_REL_OBJS)
+	$(CC_WRAP) $(CFLAGS_REL) -c bench/bench_uartx.c -o $(OBJ_REL_DIR)/bench_uartx.o
+	$(CC) $(LIB_REL_OBJS) $(OBJ_REL_DIR)/bench_uartx.o -o $(BENCH_BIN) $(LDFLAGS_REL)
 	./$(BENCH_BIN)
 
 pgo: build
@@ -108,7 +141,7 @@ audit:
 
 cross: build
 	@mkdir -p $(DIST)
-	@echo "Cross-compiling uartx into $(DIST) (USE_ZIG=$(USE_ZIG), CCACHE=$(if $(CCACHE),yes,no))"
+	@echo "Cross-compiling uartx into $(DIST) (USE_ZIG=$(USE_ZIG), STATIC=$(STATIC), CCACHE=$(if $(CCACHE),yes,no))"
 	@for spec in \
 		"gcc:x86_64-linux-musl:uartx-linux-amd64:-O3 -flto=auto -Wl,--gc-sections -lm" \
 		"aarch64-linux-gnu-gcc:aarch64-linux-musl:uartx-linux-arm64:-O3 -flto=auto -Wl,--gc-sections -lm" \
@@ -121,10 +154,18 @@ cross: build
 		IFS=: read -r native_cc zig_target out ldflags <<< "$$spec"; \
 		if [ "$(USE_ZIG)" != "1" ] && [ -n "$$native_cc" ] && command -v "$$native_cc" >/dev/null 2>&1; then \
 			echo "  [native] $$out ($$native_cc)"; \
-			$(if $(CCACHE),$(CCACHE) ,)$$native_cc $(CFLAGS_REL) $(APP_SRCS) -o "$(DIST)/$$out" $(STATIC_FLAG) $$ldflags; \
+			objdir="build/obj-cross/$$out"; \
+			mkdir -p "$$objdir"; \
+			objs=""; \
+			for src in $(APP_SRCS); do \
+				obj="$$objdir/$$(basename "$$src" .c).o"; \
+				$(if $(CCACHE),$(CCACHE) ,)$$native_cc $(CFLAGS_BASE) -O3 -flto=auto -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections -c "$$src" -o "$$obj" || exit 1; \
+				objs="$$objs $$obj"; \
+			done; \
+			$$native_cc $$objs -o "$(DIST)/$$out" $(STATIC_FLAG) $$ldflags || exit 1; \
 		elif [ -n "$(ZIG)" ]; then \
 			echo "  [zig]    $$out ($$zig_target)"; \
-			$(ZIG) cc -target "$$zig_target" -std=c11 -Iinclude -O3 -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections $(APP_SRCS) -o "$(DIST)/$$out" -lm; \
+			$(ZIG) cc -target "$$zig_target" -std=c11 -Iinclude -O3 -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections $(APP_SRCS) -o "$(DIST)/$$out" -lm || exit 1; \
 		else \
 			echo "  [skip]   $$out (no native compiler or zig)"; \
 		fi; \
