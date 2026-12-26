@@ -139,6 +139,29 @@ static void test_json_parser_adversarial(void) {
     assert(uartx_json_get_bool(doc, "ok", false) == true);
     uartx_json_free(doc);
 
+    /* Exact line/col/offset/reason/expected diagnostics via uartx_json_parse_ex */
+    const char *multiline_bad = "{\n  \"steps\": [\n    {\"op\": \"sleep\", \"ms\": 10},\n  ]\n}";
+    uartx_json_val_t *v_err = NULL;
+    uartx_json_err_t jerr;
+    assert(uartx_json_parse_ex(multiline_bad, strlen(multiline_bad), &v_err, &jerr) == UARTX_ERR_PARSE);
+    assert(v_err == NULL);
+    assert(jerr.line == 4u);
+    assert(jerr.col == 3u);
+    assert(jerr.reason != NULL && jerr.reason[0] != '\0');
+    assert(jerr.expected != NULL && jerr.expected[0] != '\0');
+
+    /* Missing colon on line 2 */
+    const char *missing_colon = "{\n  \"op\" \"sleep\"\n}";
+    assert(uartx_json_parse_ex(missing_colon, strlen(missing_colon), &v_err, &jerr) == UARTX_ERR_PARSE);
+    assert(jerr.line == 2u);
+    assert(jerr.col == 8u);
+    assert(strstr(jerr.expected, ":") != NULL);
+
+    /* Empty input */
+    assert(uartx_json_parse_ex("   ", 3u, &v_err, &jerr) == UARTX_ERR_PARSE);
+    assert(jerr.line == 1u);
+    assert(jerr.reason != NULL);
+
     /* Adversarial / malformed / depth-bomb inputs must never crash */
     const char *bad[] = {
         "", "{", "}", "[", "]", "{\"a\":}", "{\"a\":1,}", "[1,2,]",
@@ -147,8 +170,11 @@ static void test_json_parser_adversarial(void) {
     };
     for (size_t i = 0u; i < sizeof(bad) / sizeof(bad[0]); i++) {
         uartx_json_val_t *v = NULL;
-        assert(uartx_json_parse(bad[i], strlen(bad[i]), &v) != UARTX_OK);
+        uartx_json_err_t e;
+        assert(uartx_json_parse_ex(bad[i], strlen(bad[i]), &v, &e) != UARTX_OK);
         assert(v == NULL);
+        assert(e.line >= 1u && e.col >= 1u);
+        assert(e.reason != NULL && e.reason[0] != '\0');
     }
 
     /* 50,000 random byte fuzz inputs against JSON parser */
@@ -167,7 +193,7 @@ static void test_json_parser_adversarial(void) {
             uartx_json_free(v);
         }
     }
-    puts("[PASS] test_json_parser_adversarial (50,000 fuzz iterations)");
+    puts("[PASS] test_json_parser_adversarial (50,000 fuzz iterations + exact error diagnostics)");
 }
 
 static void test_matcher_and_usb_db(void) {

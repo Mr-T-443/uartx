@@ -8,11 +8,39 @@
 #include <string.h>
 
 typedef struct {
-    const char *src;
-    size_t      len;
-    size_t      pos;
-    uint32_t    depth;
+    const char      *src;
+    size_t           len;
+    size_t           pos;
+    uint32_t         depth;
+    uartx_json_err_t err;
+    bool             has_err;
 } json_parser_t;
+
+static uartx_err_t fail_json(json_parser_t *p, uartx_err_t code,
+                             const char *reason, const char *expected) {
+    if (!p->has_err) {
+        p->has_err = true;
+        p->err.offset = p->pos;
+        p->err.reason = reason;
+        p->err.expected = expected;
+    }
+    return code;
+}
+
+static void compute_line_col(const char *src, size_t offset, size_t *line_out, size_t *col_out) {
+    size_t line = 1u;
+    size_t col = 1u;
+    for (size_t i = 0u; i < offset; i++) {
+        if (src[i] == '\n') {
+            line++;
+            col = 1u;
+        } else {
+            col++;
+        }
+    }
+    *line_out = line;
+    *col_out = col;
+}
 
 static void skip_ws(json_parser_t *p) {
     while (p->pos < p->len) {
@@ -58,7 +86,7 @@ static void append_utf8_cp(uartx_strbuf_t *sb, uint32_t cp) {
 }
 
 static uartx_err_t parse_escape_char(json_parser_t *p, uartx_strbuf_t *sb) {
-    if (p->pos >= p->len) return UARTX_ERR_PARSE;
+    if (p->pos >= p->len) return fail_json(p, UARTX_ERR_PARSE, "unterminated_escape", "escape character");
     char e = p->src[p->pos++];
     if (e == '"' || e == '\\' || e == '/') { uartx_sb_append_char(sb, e); return UARTX_OK; }
     if (e == 'b') { uartx_sb_append_char(sb, '\b'); return UARTX_OK; }
@@ -68,12 +96,12 @@ static uartx_err_t parse_escape_char(json_parser_t *p, uartx_strbuf_t *sb) {
     if (e == 't') { uartx_sb_append_char(sb, '\t'); return UARTX_OK; }
     if (e == 'u' && p->pos + 4u <= p->len) {
         int cp = parse_hex4(p->src + p->pos);
-        if (cp < 0) return UARTX_ERR_PARSE;
+        if (cp < 0) return fail_json(p, UARTX_ERR_PARSE, "invalid_unicode_escape", "4 hex digits after \\u");
         p->pos += 4u;
         append_utf8_cp(sb, (uint32_t)cp);
         return UARTX_OK;
     }
-    return UARTX_ERR_PARSE;
+    return fail_json(p, UARTX_ERR_PARSE, "invalid_escape_sequence", "valid JSON escape");
 }
 
 static uartx_err_t parse_string_escaped(json_parser_t *p, size_t start, char **out_s, size_t *out_len) {
@@ -88,7 +116,10 @@ static uartx_err_t parse_string_escaped(json_parser_t *p, size_t start, char **o
             *out_len = sb.len;
             return UARTX_OK;
         }
-        if ((unsigned char)c < 0x20u) { uartx_sb_free(&sb); return UARTX_ERR_PARSE; }
+        if ((unsigned char)c < 0x20u) {
+            uartx_sb_free(&sb);
+            return fail_json(p, UARTX_ERR_PARSE, "unescaped_control_char", "escaped character in string");
+        }
         if (c == '\\') {
             uartx_err_t err = parse_escape_char(p, &sb);
             if (err != UARTX_OK) { uartx_sb_free(&sb); return err; }
@@ -97,12 +128,13 @@ static uartx_err_t parse_string_escaped(json_parser_t *p, size_t start, char **o
         }
     }
     uartx_sb_free(&sb);
-    return UARTX_ERR_PARSE;
+    return fail_json(p, UARTX_ERR_PARSE, "unterminated_string", "closing '\"'");
 }
 
-/* Zero-overhead fast path for unescaped JSON strings (99% of keys & values) */
 static uartx_err_t parse_string_raw(json_parser_t *p, char **out_s, size_t *out_len) {
-    if (p->pos >= p->len || p->src[p->pos] != '"') return UARTX_ERR_PARSE;
+    if (p->pos >= p->len || p->src[p->pos] != '"') {
+        return fail_json(p, UARTX_ERR_PARSE, "expected_string", "'\"'");
+    }
     p->pos++;
     size_t start = p->pos;
     while (p->pos < p->len) {
@@ -119,10 +151,10 @@ static uartx_err_t parse_string_raw(json_parser_t *p, char **out_s, size_t *out_
             return UARTX_OK;
         }
         if (c == '\\') return parse_string_escaped(p, start, out_s, out_len);
-        if (c < 0x20u) return UARTX_ERR_PARSE;
+        if (c < 0x20u) return fail_json(p, UARTX_ERR_PARSE, "unescaped_control_char", "escaped character in string");
         p->pos++;
     }
-    return UARTX_ERR_PARSE;
+    return fail_json(p, UARTX_ERR_PARSE, "unterminated_string", "closing '\"'");
 }
 
 static uartx_err_t parse_value(json_parser_t *p, uartx_json_val_t **out);
@@ -161,7 +193,7 @@ static uartx_err_t parse_array(json_parser_t *p, uartx_json_val_t **out) {
         if (p->pos < p->len && p->src[p->pos] == ',') { p->pos++; continue; }
         if (p->pos < p->len && p->src[p->pos] == ']') { p->pos++; *out = arr; return UARTX_OK; }
         uartx_json_free(arr);
-        return UARTX_ERR_PARSE;
+        return fail_json(p, UARTX_ERR_PARSE, "expected_array_delimiter", "',' or ']'");
     }
 }
 
@@ -186,7 +218,10 @@ static uartx_err_t parse_object_pair(json_parser_t *p, uartx_json_val_t *obj) {
     uartx_err_t err = parse_string_raw(p, &key, &klen);
     if (err != UARTX_OK) return err;
     skip_ws(p);
-    if (p->pos >= p->len || p->src[p->pos] != ':') { free(key); return UARTX_ERR_PARSE; }
+    if (p->pos >= p->len || p->src[p->pos] != ':') {
+        free(key);
+        return fail_json(p, UARTX_ERR_PARSE, "expected_colon", "':' after object key");
+    }
     p->pos++;
     uartx_json_val_t *val = NULL;
     err = parse_value(p, &val);
@@ -216,7 +251,7 @@ static uartx_err_t parse_object(json_parser_t *p, uartx_json_val_t **out) {
         if (p->pos < p->len && p->src[p->pos] == ',') { p->pos++; continue; }
         if (p->pos < p->len && p->src[p->pos] == '}') { p->pos++; *out = obj; return UARTX_OK; }
         uartx_json_free(obj);
-        return UARTX_ERR_PARSE;
+        return fail_json(p, UARTX_ERR_PARSE, "expected_object_delimiter", "',' or '}'");
     }
 }
 
@@ -243,16 +278,18 @@ static bool scan_number_syntax(json_parser_t *p) {
 
 static uartx_err_t parse_number(json_parser_t *p, uartx_json_val_t **out) {
     size_t start = p->pos;
-    if (!scan_number_syntax(p)) return UARTX_ERR_PARSE;
+    if (!scan_number_syntax(p)) return fail_json(p, UARTX_ERR_PARSE, "invalid_number", "JSON number");
     size_t nlen = p->pos - start;
-    if (nlen >= 64u) return UARTX_ERR_PARSE;
+    if (nlen >= 64u) return fail_json(p, UARTX_ERR_PARSE, "number_too_long", "number < 64 chars");
     char tmp[64];
     memcpy(tmp, p->src + start, nlen);
     tmp[nlen] = '\0';
     errno = 0;
     char *endp = NULL;
     double d = strtod(tmp, &endp);
-    if (errno == ERANGE || endp != tmp + nlen || isnan(d) || isinf(d)) return UARTX_ERR_PARSE;
+    if (errno == ERANGE || endp != tmp + nlen || isnan(d) || isinf(d)) {
+        return fail_json(p, UARTX_ERR_PARSE, "number_out_of_range", "finite IEEE-754 number");
+    }
     uartx_json_val_t *v = alloc_val(UARTX_JSON_NUMBER);
     if (v == NULL) return UARTX_ERR_NOMEM;
     v->as.num = d;
@@ -262,7 +299,9 @@ static uartx_err_t parse_number(json_parser_t *p, uartx_json_val_t **out) {
 
 static uartx_err_t parse_literal(json_parser_t *p, const char *lit, size_t n,
                                  uartx_json_type_t type, bool bval, uartx_json_val_t **out) {
-    if (p->pos + n > p->len || memcmp(p->src + p->pos, lit, n) != 0) return UARTX_ERR_PARSE;
+    if (p->pos + n > p->len || memcmp(p->src + p->pos, lit, n) != 0) {
+        return fail_json(p, UARTX_ERR_PARSE, "invalid_literal", lit);
+    }
     p->pos += n;
     uartx_json_val_t *v = alloc_val(type);
     if (v == NULL) return UARTX_ERR_NOMEM;
@@ -282,8 +321,8 @@ static uartx_err_t parse_string_val(json_parser_t *p, uartx_json_val_t **out) {
 
 static uartx_err_t parse_value(json_parser_t *p, uartx_json_val_t **out) {
     skip_ws(p);
-    if (p->pos >= p->len) return UARTX_ERR_PARSE;
-    if (p->depth >= UARTX_MAX_JSON_DEPTH) return UARTX_ERR_LIMIT;
+    if (p->pos >= p->len) return fail_json(p, UARTX_ERR_PARSE, "unexpected_eof", "JSON value");
+    if (p->depth >= UARTX_MAX_JSON_DEPTH) return fail_json(p, UARTX_ERR_LIMIT, "max_depth_exceeded", "nesting <= 32");
     char c = p->src[p->pos];
     if (c == '"') return parse_string_val(p, out);
     if (c == 'n') return parse_literal(p, "null", 4u, UARTX_JSON_NULL, false, out);
@@ -298,19 +337,34 @@ static uartx_err_t parse_value(json_parser_t *p, uartx_json_val_t **out) {
     return parse_number(p, out);
 }
 
-uartx_err_t uartx_json_parse(const char *src, size_t len, uartx_json_val_t **out) {
+uartx_err_t uartx_json_parse_ex(const char *src, size_t len,
+                                uartx_json_val_t **out, uartx_json_err_t *err_out) {
+    if (err_out != NULL) memset(err_out, 0, sizeof(*err_out));
     if (src == NULL || out == NULL) return UARTX_ERR_INVALID_ARG;
     *out = NULL;
-    json_parser_t p = {src, len, 0u, 0u};
+    json_parser_t p;
+    memset(&p, 0, sizeof(p));
+    p.src = src;
+    p.len = len;
     uartx_err_t err = parse_value(&p, out);
-    if (err != UARTX_OK) return err;
-    skip_ws(&p);
-    if (p.pos != p.len) {
-        uartx_json_free(*out);
-        *out = NULL;
-        return UARTX_ERR_PARSE;
+    if (err == UARTX_OK) {
+        skip_ws(&p);
+        if (p.pos != p.len) {
+            uartx_json_free(*out);
+            *out = NULL;
+            err = fail_json(&p, UARTX_ERR_PARSE, "trailing_characters", "end of JSON document");
+        }
     }
-    return UARTX_OK;
+    if (err != UARTX_OK && err_out != NULL) {
+        *err_out = p.err;
+        compute_line_col(src, p.err.offset <= len ? p.err.offset : len,
+                         &err_out->line, &err_out->col);
+    }
+    return err;
+}
+
+uartx_err_t uartx_json_parse(const char *src, size_t len, uartx_json_val_t **out) {
+    return uartx_json_parse_ex(src, len, out, NULL);
 }
 
 void uartx_json_free(uartx_json_val_t *val) {

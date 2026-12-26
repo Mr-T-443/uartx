@@ -28,13 +28,9 @@ static uartx_err_t write_all_fd(int fd, const char *buf, size_t len) {
     size_t sent = 0u;
     while (sent < len) {
         ssize_t n = write(fd, buf + sent, len - sent);
-        if (n > 0) {
-            sent += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            return UARTX_ERR_IO;
-        }
+        if (n > 0) sent += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else return UARTX_ERR_IO;
     }
     return UARTX_OK;
 }
@@ -52,20 +48,30 @@ static uartx_err_t read_line_fd(int fd, uartx_strbuf_t *out, uint32_t timeout_ms
         }
         if (r == 0) return UARTX_ERR_TIMEOUT;
         ssize_t n = read(fd, tmp, sizeof(tmp));
-        if (n <= 0) {
-            return (out->len > 0u) ? UARTX_OK : UARTX_ERR_DISCONNECTED;
-        }
+        if (n <= 0) return (out->len > 0u) ? UARTX_OK : UARTX_ERR_DISCONNECTED;
         for (ssize_t i = 0; i < n; i++) {
             if (tmp[i] == '\n') {
                 uartx_sb_append_mem(out, tmp, (size_t)i);
                 return out->oom ? UARTX_ERR_NOMEM : UARTX_OK;
             }
         }
-        if (out->len + (size_t)n > UARTX_MAX_IPC_FRAME_BYTES) {
-            return UARTX_ERR_OVERFLOW;
-        }
+        if (out->len + (size_t)n > UARTX_MAX_IPC_FRAME_BYTES) return UARTX_ERR_OVERFLOW;
         uartx_sb_append_mem(out, tmp, (size_t)n);
     }
+}
+
+static void append_parse_err(uartx_strbuf_t *resp, const uartx_json_err_t *jerr) {
+    uartx_sb_append_str(resp, "{\"ok\":false,\"error\":\"parse_error\",\"reason\":");
+    uartx_sb_append_json_cstr(resp, jerr->reason != NULL ? jerr->reason : "invalid_json");
+    uartx_sb_append_str(resp, ",\"expected\":");
+    uartx_sb_append_json_cstr(resp, jerr->expected != NULL ? jerr->expected : "valid JSON");
+    uartx_sb_append_str(resp, ",\"line\":");
+    uartx_sb_append_u64(resp, (uint64_t)jerr->line);
+    uartx_sb_append_str(resp, ",\"col\":");
+    uartx_sb_append_u64(resp, (uint64_t)jerr->col);
+    uartx_sb_append_str(resp, ",\"offset\":");
+    uartx_sb_append_u64(resp, (uint64_t)jerr->offset);
+    uartx_sb_append_char(resp, '}');
 }
 
 static void handle_client_fd(uartx_mgr_t *mgr, int cfd, bool *shutdown_req) {
@@ -75,20 +81,21 @@ static void handle_client_fd(uartx_mgr_t *mgr, int cfd, bool *shutdown_req) {
     uartx_sb_init(&resp);
     if (read_line_fd(cfd, &req, 5000u) == UARTX_OK && req.len > 0u) {
         uartx_json_val_t *doc = NULL;
-        if (uartx_json_parse(req.data, req.len, &doc) == UARTX_OK) {
+        uartx_json_err_t jerr;
+        if (uartx_json_parse_ex(req.data, req.len, &doc, &jerr) == UARTX_OK) {
             const char *op = uartx_json_get_str(doc, "op", "");
             const uartx_json_val_t *args = uartx_json_obj_get(doc, "args");
             if (strcmp(op, "shutdown") == 0) {
                 uartx_sb_append_str(&resp, "{\"ok\":true,\"shutdown\":true}");
                 *shutdown_req = true;
             } else if (strcmp(op, "ping") == 0) {
-                uartx_sb_append_str(&resp, "{\"ok\":true,\"pong\":true}");
+                uartx_sb_append_str(&resp, "{\"ok\":true,\"pong\":true,\"version\":\"" UARTX_VERSION "\"}");
             } else {
                 (void)uartx_dispatch_op(mgr, op, args != NULL ? args : doc, &resp);
             }
             uartx_json_free(doc);
         } else {
-            uartx_sb_append_str(&resp, "{\"ok\":false,\"error\":\"parse_error\"}");
+            append_parse_err(&resp, &jerr);
         }
         uartx_sb_append_char(&resp, '\n');
         (void)write_all_fd(cfd, resp.data, resp.len);
@@ -104,10 +111,7 @@ static int bind_unix_socket(const char *path) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(addr.sun_path)) {
-        close(fd);
-        return -1;
-    }
+    if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return -1; }
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
     unlink(path);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 16) != 0) {
@@ -125,9 +129,7 @@ uartx_err_t uartx_daemon_run(const char *ipc_path) {
         path = default_path;
     }
     int lfd = bind_unix_socket(path);
-    if (lfd < 0) {
-        return UARTX_ERR_IO;
-    }
+    if (lfd < 0) return UARTX_ERR_IO;
     g_daemon_stop = 0;
     signal(SIGTERM, on_stop_signal);
     signal(SIGINT, on_stop_signal);
@@ -155,9 +157,7 @@ uartx_err_t uartx_daemon_run(const char *ipc_path) {
         int r = poll(pfds, nfds, 50);
         if (r > 0 && (pfds[0].revents & POLLIN)) {
             int cfd = accept(lfd, NULL, NULL);
-            if (cfd >= 0) {
-                handle_client_fd(&mgr, cfd, &shutdown_req);
-            }
+            if (cfd >= 0) handle_client_fd(&mgr, cfd, &shutdown_req);
         }
         uartx_mgr_poll_once(&mgr, 0u);
     }
@@ -174,15 +174,9 @@ static int connect_unix_socket(const char *path) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(addr.sun_path)) {
-        close(fd);
-        return -1;
-    }
+    if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return -1; }
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
     return fd;
 }
 
@@ -218,16 +212,10 @@ uartx_err_t uartx_ipc_call(const char *ipc_path, const char *req_json, size_t re
             fd = connect_unix_socket(path);
         }
     }
-    if (fd < 0) {
-        return UARTX_ERR_DISCONNECTED;
-    }
+    if (fd < 0) return UARTX_ERR_DISCONNECTED;
     uartx_err_t err = write_all_fd(fd, req_json, req_len);
-    if (err == UARTX_OK) {
-        err = write_all_fd(fd, "\n", 1u);
-    }
-    if (err == UARTX_OK) {
-        err = read_line_fd(fd, resp_out, 30000u);
-    }
+    if (err == UARTX_OK) err = write_all_fd(fd, "\n", 1u);
+    if (err == UARTX_OK) err = read_line_fd(fd, resp_out, 30000u);
     close(fd);
     return err;
 }
@@ -240,21 +228,12 @@ uartx_err_t uartx_ipc_stop(const char *ipc_path) {
     uartx_sb_free(&resp);
     return err;
 }
-
 #else
-uartx_err_t uartx_daemon_run(const char *ipc_path) {
-    (void)ipc_path;
-    return UARTX_ERR_UNSUPPORTED;
-}
-
+uartx_err_t uartx_daemon_run(const char *ipc_path) { (void)ipc_path; return UARTX_ERR_UNSUPPORTED; }
 uartx_err_t uartx_ipc_call(const char *ipc_path, const char *req_json, size_t req_len,
                            uartx_strbuf_t *resp_out, bool auto_spawn) {
     (void)ipc_path; (void)req_json; (void)req_len; (void)resp_out; (void)auto_spawn;
     return UARTX_ERR_UNSUPPORTED;
 }
-
-uartx_err_t uartx_ipc_stop(const char *ipc_path) {
-    (void)ipc_path;
-    return UARTX_ERR_UNSUPPORTED;
-}
+uartx_err_t uartx_ipc_stop(const char *ipc_path) { (void)ipc_path; return UARTX_ERR_UNSUPPORTED; }
 #endif

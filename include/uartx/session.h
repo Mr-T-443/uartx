@@ -30,6 +30,7 @@ typedef struct {
     uint64_t         rx_bytes;
     bool             auto_reconnect;
     bool             capture_timestamps;
+    bool             capture_tx;
 } uartx_session_t;
 
 typedef struct {
@@ -46,11 +47,13 @@ typedef struct {
     bool             auto_reconnect;
     const char      *capture_path; /* Optional capture file path */
     bool             capture_timestamps;
+    bool             capture_tx;   /* Explicitly opt-in TX logging (default false) */
 } uartx_open_opts_t;
 
 typedef struct {
     uint64_t         cursor;       /* 0 + use_default_cursor=true -> session's default cursor */
     bool             use_default_cursor;
+    bool             at_tail;      /* Non-destructively start from current head cursor */
     bool             advance_cursor;
     uint32_t         timeout_ms;
     uint32_t         idle_ms;
@@ -80,6 +83,8 @@ typedef struct {
     bool                   strip_ansi;
     bool                   from_cursor;
     uint64_t               cursor;
+    bool                   skip_echo;   /* Skip echoed command line before matching */
+    bool                   anchor_line; /* Only match patterns at start of line */
 } uartx_expect_opts_t;
 
 typedef struct {
@@ -87,6 +92,7 @@ typedef struct {
     size_t   pattern_index;
     uint64_t next_cursor;
     size_t   raw_bytes;
+    size_t   echo_skipped_bytes;
     uint64_t elapsed_ms;
 } uartx_expect_meta_t;
 
@@ -99,6 +105,9 @@ uartx_session_t *uartx_mgr_find(uartx_mgr_t *mgr, const char *id);
 
 /* Pump RX and auto-reconnect state machine for all sessions (non-blocking) */
 void uartx_mgr_poll_once(uartx_mgr_t *mgr, uint32_t wait_ms);
+
+/* Drain any immediately available RX bytes into ring buffer (for race-free head snapshot) */
+void uartx_session_drain_rx(uartx_session_t *s);
 
 /* Session operations */
 uartx_err_t uartx_session_write(uartx_session_t *s,

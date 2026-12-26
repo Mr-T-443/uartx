@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define UARTX_VERSION "1.0.0"
+#define UARTX_VERSION "1.0.2"
 #define UARTX_NAME "uartx"
 
 /* Centralized compile-time limits */

@@ -42,18 +42,11 @@ jobs:
             static: 1
             install_deps: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
             run_tests: false
-          - artifact: uartx-darwin-arm64
-            os: macos-15
+          - artifact: uartx-darwin
+            os: macos-latest
             cc: clang
             static: 0
             run_tests: true
-          - artifact: uartx-darwin-amd64
-            os: macos-15
-            cc: clang
-            static: 0
-            extra_cflags: -arch x86_64
-            extra_ldflags: -arch x86_64
-            run_tests: false
           - artifact: uartx-windows-amd64.exe
             os: windows-latest
             shell: msys2 {0}
@@ -105,6 +98,7 @@ jobs:
           ccache -z
 
       - name: Build release
+        if: matrix.artifact != 'uartx-darwin'
         run: |
           make release \
             CC="${{ matrix.cc }}" \
@@ -122,6 +116,19 @@ jobs:
           fi
           ls -lh "dist/${{ matrix.artifact }}"
 
+      - name: Build macOS release (arm64 + x86_64)
+        if: matrix.artifact == 'uartx-darwin'
+        run: |
+          mkdir -p dist
+          rm -rf build/obj/rel
+          make release CC=clang STATIC=0 EXTRA_CFLAGS="-arch x86_64" EXTRA_LDFLAGS="-arch x86_64"
+          cp build/uartx dist/uartx-darwin-amd64
+          rm -rf build/obj/rel
+          make release CC=clang STATIC=0 EXTRA_CFLAGS="-arch arm64" EXTRA_LDFLAGS="-arch arm64"
+          cp build/uartx dist/uartx-darwin-arm64
+          file dist/uartx-darwin-*
+          ls -lh dist/uartx-darwin-*
+
       - name: Run unit & E2E tests
         if: matrix.run_tests
         run: |
@@ -132,10 +139,16 @@ jobs:
             EXTRA_LDFLAGS="${{ matrix.extra_ldflags }}"
 
       - name: Smoke test binary
-        if: matrix.os == 'windows-latest' || matrix.artifact == 'uartx-linux-amd64' || matrix.artifact == 'uartx-linux-arm64' || matrix.artifact == 'uartx-darwin-arm64'
+        if: matrix.os == 'windows-latest' || matrix.artifact == 'uartx-linux-amd64' || matrix.artifact == 'uartx-linux-arm64'
         run: |
           ./dist/${{ matrix.artifact }} version
           ./dist/${{ matrix.artifact }} --help
+
+      - name: Smoke test macOS binary
+        if: matrix.artifact == 'uartx-darwin'
+        run: |
+          ./dist/uartx-darwin-arm64 version
+          ./dist/uartx-darwin-arm64 --help
 
       - name: Show ccache stats
         if: always()
@@ -145,7 +158,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          path: dist/uartx-*
           if-no-files-found: error
 
   release:

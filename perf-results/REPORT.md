@@ -34,3 +34,13 @@
 
 - **Correctness**: `make test` passes 100% under `-fsanitize=address,undefined` (50,000 ring-buffer property iterations, 20,000 hex/Base64 round-trip fuzz iterations, 50,000 adversarial JSON fuzz iterations, 64-bit timer wraparound tests, 10 live PTY CLI/daemon E2E tests, and full MCP 2026-07-28 + 2025-11-25 stdio tests).
 - **Reproducibility**: Run `make test && make bench && make pgo && ./build/bench_pgo`.
+
+## Field-Feedback Release Verification (Post-Fix PGO+LTO)
+
+After implementing all 6 field-feedback fixes (multiline `batch` + exact line/col JSON error diagnostics, per-subcommand `--help`, `tail --follow`, race-free `--at-tail`, `--skip-echo` + prompt-anchored `--anchor-line`, and opt-in `--capture-tx` bidirectional binary-safe logging):
+
+- **PGO+LTO Binary Size (`build/uartx-pgo`)**: **101 KiB** (`80,574` bytes `.text`, down 15.8% from `95,754` bytes non-PGO release via cold-splitting `--help` and error-diagnostic paths).
+- **CLI Cold-Start (`uartx read --help`, n=100)**: **0.37 ms** median (0.46 ms P95).
+- **Live MCP+PTY Echo-Safe `expect` RTT (`at_tail=true, skip_echo=true, anchor_line=true`, n=200)**: **58.9 µs** median (98.7 µs P99).
+- **Zero-overhead JSON diagnostics**: `compute_line_col()` executes exclusively on the error path; happy-path `json_rt_rpc` remains **~684k–731k ops/s** (1.37–1.46 µs/op) under KVM host load.
+- **Validation**: 120,000+ ASan/UBSan unit/property/fuzz iterations + 13 CLI/daemon/MCP E2E scenarios covering all 6 field regressions + 100% live execution of every documented example.

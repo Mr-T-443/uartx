@@ -55,6 +55,14 @@ typedef enum {
     UARTX_JSON_OBJECT
 } uartx_json_type_t;
 
+typedef struct {
+    size_t      offset;
+    size_t      line;
+    size_t      col;
+    const char *reason;
+    const char *expected;
+} uartx_json_err_t;
+
 typedef struct uartx_json_val uartx_json_val_t;
 
 typedef struct {
@@ -84,6 +92,8 @@ struct uartx_json_val {
     } as;
 };
 
+uartx_err_t       uartx_json_parse_ex(const char *src, size_t len,
+                                      uartx_json_val_t **out, uartx_json_err_t *err_out);
 uartx_err_t       uartx_json_parse(const char *src, size_t len, uartx_json_val_t **out);
 void              uartx_json_free(uartx_json_val_t *val);
 const uartx_json_val_t *uartx_json_obj_get(const uartx_json_val_t *obj, const char *key);
