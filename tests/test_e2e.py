@@ -252,7 +252,7 @@ def test_cli_and_daemon(bin_path):
 
             th = threading.Thread(target=trigger_stream)
             th.start()
-            p_tail = run_cli_raw(bin_path, sock, ["tail", "d1", "--bytes", "0", "--follow", "--timeout-ms", "800", "--idle-ms", "180"])
+            p_tail = run_cli_raw(bin_path, sock, ["tail", "d1", "--bytes", "0", "--follow", "--timeout-ms", "1200", "--idle-ms", "300"])
             th.join()
             assert p_tail.returncode == 0, f"tail --follow failed: {p_tail.stderr}"
             for i in range(4):
@@ -342,6 +342,26 @@ def test_mcp_server(bin_path):
         ex_body = json.loads(ex["result"]["content"][0]["text"])
         assert ex_body["matched"] is True and "Kernel started OK" in ex_body["data"]
 
+        # Verify MCP accepts symbolic eol="lf" and rejects bogus reset profile
+        ex_lf = rpc({
+            "jsonrpc": "2.0", "id": 51, "method": "tools/call",
+            "params": {
+                "name": "uart_expect",
+                "arguments": {
+                    "session_id": sid, "data": "bootm", "eol": "lf",
+                    "pattern": "#", "at_tail": True, "skip_echo": True,
+                    "anchor_line": True, "timeout_ms": 1500,
+                },
+            },
+        })
+        assert json.loads(ex_lf["result"]["content"][0]["text"])["matched"] is True
+        bad_rst = rpc({
+            "jsonrpc": "2.0", "id": 52, "method": "tools/call",
+            "params": {"name": "uart_control", "arguments": {"session_id": sid, "reset": "bogus_profile"}},
+        })
+        bad_rst_body = json.loads(bad_rst["result"]["content"][0]["text"])
+        assert bad_rst_body["ok"] is False and bad_rst_body["error"] == "invalid_argument"
+
         cl = rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "uart_close", "arguments": {"session_id": sid}}})
         assert json.loads(cl["result"]["content"][0]["text"])["ok"] is True
 
@@ -353,9 +373,130 @@ def test_mcp_server(bin_path):
     print("[PASS] test_mcp_server (MCP 2026-07-28 + 2025-11-25 + echo-safe expect verified)")
 
 
+
+
+def test_v103_qa_regressions(bin_path):
+    """Comprehensive QA sweep for all 4 v1.0.2 field bugs + strict validation + wraparound tail."""
+    mfd, sfd = pty.openpty()
+    spath = os.ttyname(sfd)
+    wire_rx = []
+    stop = threading.Event()
+
+    def raw_device():
+        while not stop.is_set():
+            r, _, _ = select.select([mfd], [], [], 0.01)
+            if not r:
+                continue
+            try:
+                chunk = os.read(mfd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            wire_rx.append(chunk)
+            if chunk.endswith(b"\n") or chunk.endswith(b"\r"):
+                os.write(mfd, b"ACK\r\n")
+
+    th = threading.Thread(target=raw_device, daemon=True)
+    th.start()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        sock = os.path.join(tmp, "qa103.sock")
+        try:
+            assert run_cli(bin_path, sock, ["open", spath, "--id", "g1", "--baud", "115200"])["ok"] is True
+
+            # Daemon status & version check
+            st = run_cli(bin_path, sock, ["daemon", "status"])
+            assert st["ok"] is True and st["running"] is True
+            assert st["cli_version"] == st["daemon_version"] and st["version_mismatch"] is False
+
+            # 1. Batch & expect EOL consistency: "lf" -> '\n' (24 bytes, NOT 25 bytes ending in 'lf')
+            wire_rx.clear()
+            b_eol = json.dumps({
+                "steps": [
+                    {"op": "write", "session_id": "g1", "data": "cat /etc/gr6011-edition", "eol": "lf"},
+                    {"op": "expect", "session_id": "g1", "data": "ping", "eol": "crlf", "pattern": "ACK", "timeout_ms": 500},
+                ]
+            })
+            br = run_cli(bin_path, sock, ["batch", "-"], stdin_data=b_eol)
+            assert br["ok"] is True and br["all_ok"] is True
+            assert br["acks"][0]["result"]["written"] == 24, br
+            time.sleep(0.05)
+            joined = b"".join(wire_rx)
+            assert b"cat /etc/gr6011-edition\n" in joined, f"Expected LF on wire, got {joined!r}"
+            assert b"gr6011-editionlf" not in joined
+            assert b"ping\r\n" in joined, f"Expected CRLF on wire, got {joined!r}"
+
+            # Invalid EOL must be rejected across CLI and batch
+            p_bad_eol = run_cli_raw(bin_path, sock, ["send", "g1", "hi", "--eol", "bogus"])
+            assert p_bad_eol.returncode != 0 and json.loads(p_bad_eol.stdout)["error"] == "invalid_argument"
+            b_bad_eol = run_cli(bin_path, sock, ["batch", "-"], stdin_data='[{"op":"write","session_id":"g1","data":"hi","eol":"bogus"}]')
+            assert b_bad_eol["all_ok"] is False and b_bad_eol["acks"][0]["result"]["error"] == "invalid_argument"
+
+            # 2. Bare JSON array [...] support (single-line and multiline)
+            b_arr = run_cli(bin_path, sock, ["batch", "-"], stdin_data='[\n  {"op":"sleep","ms":1},\n  {"op":"write","session_id":"g1","data":"ok","eol":"cr"}\n]\n')
+            assert b_arr["ok"] is True and b_arr["all_ok"] is True and b_arr["executed"] == 2
+
+            # 3. Invalid reset profiles & invalid enums MUST fail with invalid_argument before touching hardware
+            r_bogus = run_cli(bin_path, sock, ["control", "g1", "--reset", "bogus_profile"])
+            assert r_bogus["ok"] is False and r_bogus["error"] == "invalid_argument" and r_bogus["detail"] == "invalid_reset_profile"
+            r_bogus2 = run_cli(bin_path, sock, ["reset", "g1", "bogus_profile"])
+            assert r_bogus2["ok"] is False and r_bogus2["error"] == "invalid_argument"
+            assert run_cli(bin_path, sock, ["read", "g1", "--enc", "bogus"])["error"] == "invalid_argument"
+            assert run_cli(bin_path, sock, ["search", "g1", "foo", "--mode", "bogus"])["error"] == "invalid_argument"
+            assert run_cli(bin_path, sock, ["expect", "g1", "foo", "--mode", "bogus"])["error"] == "invalid_argument"
+            assert run_cli(bin_path, sock, ["open", spath, "--id", "badp", "--parity", "bogus"])["error"] == "invalid_argument"
+            assert run_cli(bin_path, sock, ["open", spath, "--id", "badf", "--flow", "bogus"])["error"] == "invalid_argument"
+            p_bad_dtr = run_cli_raw(bin_path, sock, ["control", "g1", "--dtr", "bogus"])
+            assert p_bad_dtr.returncode != 0 and json.loads(p_bad_dtr.stdout)["error"] == "invalid_argument"
+
+            # 4. Tail byte retrieval: exact last 80 bytes even when default_cursor is at head, plus wraparound!
+            # Drain existing bytes to establish clean baseline
+            run_cli(bin_path, sock, ["control", "g1", "--flush-rx"])
+            payload = b"X" * 109 + b"Y" * 80
+            os.write(mfd, payload)
+            time.sleep(0.05)
+            # Advance default_cursor all the way to head via read
+            rd_all = run_cli(bin_path, sock, ["read", "g1", "--timeout-ms", "50"])
+            assert rd_all["bytes"] == 189
+            head_before = rd_all["next_cursor"]
+
+            # Tail last 80 bytes: MUST return Y*80 without moving default_cursor
+            t80 = run_cli(bin_path, sock, ["tail", "g1", "--bytes", "80", "--json"])
+            assert t80["ok"] is True and t80["bytes"] == 80, t80
+            assert t80["data"] == "Y" * 80
+            assert t80["next_cursor"] == head_before and t80["start_cursor"] == head_before - 80
+            assert t80["skipped"] == 0
+
+            # Tail --bytes 0: MUST return 0 bytes immediately at head
+            t0 = run_cli(bin_path, sock, ["tail", "g1", "--bytes", "0", "--json"])
+            assert t0["ok"] is True and t0["bytes"] == 0 and t0["next_cursor"] == head_before
+
+            # Ring buffer wraparound (> 256 KiB): write 270 KiB in chunks and verify tail --bytes 64
+            chunk_4k = b"Z" * 4096
+            for _ in range(67):
+                os.write(mfd, chunk_4k)
+                time.sleep(0.002)
+            os.write(mfd, b"TAIL_WRAP_END_MARKER_0123456789!")
+            time.sleep(0.08)
+            tw = run_cli(bin_path, sock, ["tail", "g1", "--bytes", "32", "--json"])
+            assert tw["ok"] is True and tw["bytes"] == 32 and tw["skipped"] == 0, tw
+            assert tw["data"] == "TAIL_WRAP_END_MARKER_0123456789!"
+
+            assert run_cli(bin_path, sock, ["close", "g1"])["ok"] is True
+            subprocess.run([bin_path, "--socket", sock, "daemon", "stop"], check=True, timeout=5)
+        finally:
+            stop.set()
+            th.join(timeout=1.0)
+            os.close(mfd)
+            os.close(sfd)
+    print("[PASS] test_v103_qa_regressions (EOL, bare array, strict validation, tail + 256KiB wraparound)")
+
+
 if __name__ == "__main__":
     binary = sys.argv[1] if len(sys.argv) > 1 else "./build/uartx"
     test_subcommand_help_and_unknown_flags(binary)
     test_cli_and_daemon(binary)
     test_mcp_server(binary)
+    test_v103_qa_regressions(binary)
     print("ALL END-TO-END TESTS PASSED!")

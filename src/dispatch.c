@@ -120,8 +120,22 @@ static uartx_err_t op_open(uartx_mgr_t *mgr, const uartx_json_val_t *args, uartx
     opts.cfg.baud = (uint32_t)uartx_json_get_u64(args, "baud", UARTX_DEFAULT_BAUD);
     opts.cfg.data_bits = (uint8_t)uartx_json_get_u64(args, "data_bits", 8u);
     opts.cfg.stop_bits = (uint8_t)uartx_json_get_u64(args, "stop_bits", 1u);
-    opts.cfg.parity = (uint8_t)uartx_parity_parse(uartx_json_get_str(args, "parity", "none"), NULL);
-    opts.cfg.flow_control = (uint8_t)uartx_flow_parse(uartx_json_get_str(args, "flow", "none"), NULL);
+    bool par_ok = false, flow_ok = false;
+    opts.cfg.parity = (uint8_t)uartx_parity_parse(uartx_json_get_str(args, "parity", "none"), &par_ok);
+    opts.cfg.flow_control = (uint8_t)uartx_flow_parse(uartx_json_get_str(args, "flow", "none"), &flow_ok);
+    if (!par_ok) {
+        append_err_json(out, UARTX_ERR_INVALID_ARG, "invalid_parity", "valid parity: none, odd, even");
+        return UARTX_ERR_INVALID_ARG;
+    }
+    if (!flow_ok) {
+        append_err_json(out, UARTX_ERR_INVALID_ARG, "invalid_flow", "valid flow: none, hw, sw");
+        return UARTX_ERR_INVALID_ARG;
+    }
+    if (opts.cfg.baud == 0u || opts.cfg.data_bits < 5u || opts.cfg.data_bits > 8u ||
+        (opts.cfg.stop_bits != 1u && opts.cfg.stop_bits != 2u)) {
+        append_err_json(out, UARTX_ERR_INVALID_ARG, "invalid_port_config", "check baud (>0), data_bits (5..8), stop_bits (1|2)");
+        return UARTX_ERR_INVALID_ARG;
+    }
     opts.cfg.dtr_on_open = uartx_json_get_bool(args, "dtr", false);
     opts.cfg.rts_on_open = uartx_json_get_bool(args, "rts", false);
     opts.cfg.exclusive = uartx_json_get_bool(args, "exclusive", true);
@@ -158,19 +172,21 @@ static uartx_err_t op_sessions(uartx_mgr_t *mgr, uartx_strbuf_t *out) {
 static uartx_err_t build_tx_payload(const uartx_json_val_t *args, uint8_t **out_buf, size_t *out_len) {
     const char *data = uartx_json_get_str(args, "data", "");
     const char *enc_s = uartx_json_get_str(args, "encoding", "utf8");
-    const char *eol = uartx_json_get_str(args, "eol", "");
+    const char *eol_in = uartx_json_get_str(args, "eol", "");
     bool ok = false;
     uartx_encoding_t enc = uartx_encoding_parse(enc_s, &ok);
     if (!ok) return UARTX_ERR_INVALID_ARG;
+    const char *eol_bytes = "";
+    size_t eol_len = 0u;
+    if (!uartx_eol_resolve(eol_in, &eol_bytes, &eol_len)) return UARTX_ERR_INVALID_ARG;
     uint8_t *raw = NULL;
     size_t rlen = 0u;
     uartx_err_t err = uartx_decode_payload(data, strlen(data), enc, &raw, &rlen);
     if (err != UARTX_OK) return err;
-    size_t eol_len = strlen(eol);
     if (eol_len > 0u && enc == UARTX_ENC_UTF8) {
         uint8_t *nb = (uint8_t *)realloc(raw, rlen + eol_len + 1u);
         if (nb == NULL) { free(raw); return UARTX_ERR_NOMEM; }
-        memcpy(nb + rlen, eol, eol_len);
+        memcpy(nb + rlen, eol_bytes, eol_len);
         raw = nb;
         rlen += eol_len;
     }
@@ -190,8 +206,16 @@ static uartx_err_t op_write(uartx_mgr_t *mgr, const uartx_json_val_t *args, uart
     size_t tx_len = 0u;
     uartx_err_t err = build_tx_payload(args, &tx, &tx_len);
     if (err != UARTX_OK) {
-        append_err_json(out, err, "invalid_payload", "check encoding (utf8|hex|base64) and data format");
+        append_err_json(out, err, "invalid_payload", "check encoding (utf8|hex|base64), eol (none|lf|cr|crlf), and data format");
         return err;
+    }
+    bool renc_ok = false;
+    uartx_encoding_t read_enc = uartx_encoding_parse(
+        uartx_json_get_str(args, "read_encoding", uartx_json_get_str(args, "encoding", "utf8")), &renc_ok);
+    if (!renc_ok) {
+        free(tx);
+        append_err_json(out, UARTX_ERR_INVALID_ARG, "invalid_encoding", "valid encoding: utf8, hex, base64");
+        return UARTX_ERR_INVALID_ARG;
     }
     uint32_t read_ms = (uint32_t)uartx_json_get_u64(args, "read_ms", 0u);
     bool at_tail = uartx_json_get_bool(args, "at_tail", false);
@@ -220,8 +244,7 @@ static uartx_err_t op_write(uartx_mgr_t *mgr, const uartx_json_val_t *args, uart
         ro.timeout_ms = read_ms;
         ro.idle_ms = (uint32_t)uartx_json_get_u64(args, "idle_ms", UARTX_DEFAULT_IDLE_MS);
         ro.max_bytes = (size_t)uartx_json_get_u64(args, "max_bytes", 16384u);
-        ro.encoding = uartx_encoding_parse(
-            uartx_json_get_str(args, "read_encoding", uartx_json_get_str(args, "encoding", "utf8")), NULL);
+        ro.encoding = read_enc;
         ro.strip_ansi = uartx_json_get_bool(args, "strip_ansi", true);
         uartx_strbuf_t rdata;
         uartx_sb_init(&rdata);
@@ -255,25 +278,36 @@ static uartx_err_t op_read(uartx_mgr_t *mgr, const uartx_json_val_t *args, uartx
     }
     uartx_read_opts_t ro;
     memset(&ro, 0, sizeof(ro));
-    uint64_t tail_bytes = uartx_json_get_u64(args, "tail_bytes", 0u);
+    bool enc_ok = false;
+    ro.encoding = uartx_encoding_parse(uartx_json_get_str(args, "encoding", "utf8"), &enc_ok);
+    if (!enc_ok) {
+        append_err_json(out, UARTX_ERR_INVALID_ARG, "invalid_encoding", "valid encoding: utf8, hex, base64");
+        return UARTX_ERR_INVALID_ARG;
+    }
+    const uartx_json_val_t *tb_v = uartx_json_obj_get(args, "tail_bytes");
+    uint64_t tail_bytes = (tb_v != NULL) ? uartx_json_get_u64(args, "tail_bytes", 0u) : 0u;
     const uartx_json_val_t *cur_v = uartx_json_obj_get(args, "cursor");
     ro.at_tail = uartx_json_get_bool(args, "at_tail", false);
-    if (tail_bytes > 0u) {
+    if (tb_v != NULL) {
         uartx_session_drain_rx(s);
         uint64_t head = uartx_rb_head_cursor(&s->rx_buf);
+        uint64_t oldest = uartx_rb_oldest_cursor(&s->rx_buf);
+        uint64_t want = (head > tail_bytes) ? (head - tail_bytes) : oldest;
+        if (want < oldest) want = oldest;
         ro.use_default_cursor = false;
         ro.at_tail = false;
-        ro.cursor = (head > tail_bytes) ? (head - tail_bytes) : 0u;
+        ro.cursor = want;
         ro.advance_cursor = false;
+        ro.timeout_ms = (uint32_t)uartx_json_get_u64(args, "timeout_ms", 0u);
+        ro.max_bytes = (size_t)uartx_json_get_u64(args, "max_bytes", tail_bytes > 0u ? tail_bytes : 1u);
     } else {
         ro.use_default_cursor = (cur_v == NULL && !ro.at_tail);
         ro.cursor = (cur_v != NULL) ? uartx_json_get_u64(args, "cursor", 0u) : 0u;
         ro.advance_cursor = !uartx_json_get_bool(args, "peek", false);
+        ro.timeout_ms = (uint32_t)uartx_json_get_u64(args, "timeout_ms", 250u);
+        ro.max_bytes = (size_t)uartx_json_get_u64(args, "max_bytes", 32768u);
     }
-    ro.timeout_ms = (uint32_t)uartx_json_get_u64(args, "timeout_ms", tail_bytes > 0u ? 0u : 250u);
     ro.idle_ms = (uint32_t)uartx_json_get_u64(args, "idle_ms", UARTX_DEFAULT_IDLE_MS);
-    ro.max_bytes = (size_t)uartx_json_get_u64(args, "max_bytes", tail_bytes > 0u ? tail_bytes : 32768u);
-    ro.encoding = uartx_encoding_parse(uartx_json_get_str(args, "encoding", "utf8"), NULL);
     ro.strip_ansi = uartx_json_get_bool(args, "strip_ansi", true);
 
     uartx_strbuf_t data;
@@ -302,11 +336,10 @@ static uartx_err_t op_read(uartx_mgr_t *mgr, const uartx_json_val_t *args, uartx
     return UARTX_OK;
 }
 
-static size_t parse_patterns(const uartx_json_val_t *args, uartx_pattern_t *pats, size_t cap) {
-    uartx_match_mode_t mode = UARTX_MATCH_LITERAL;
+static size_t parse_patterns(const uartx_json_val_t *args, uartx_pattern_t *pats, size_t cap, bool *mode_ok) {
     const char *ms = uartx_json_get_str(args, "mode", "literal");
-    if (strcmp(ms, "regex") == 0) mode = UARTX_MATCH_REGEX;
-    else if (strcmp(ms, "glob") == 0) mode = UARTX_MATCH_GLOB;
+    uartx_match_mode_t mode = uartx_match_mode_parse(ms, mode_ok);
+    if (mode_ok != NULL && !(*mode_ok)) return 0u;
     bool nocase = uartx_json_get_bool(args, "ignore_case", false);
 
     size_t n = 0u;
@@ -343,9 +376,20 @@ static uartx_err_t op_expect(uartx_mgr_t *mgr, const uartx_json_val_t *args, uar
         return UARTX_ERR_NOT_FOUND;
     }
     uartx_pattern_t pats[UARTX_MAX_EXPECT_PATTERNS];
-    size_t npats = parse_patterns(args, pats, UARTX_MAX_EXPECT_PATTERNS);
+    bool mode_ok = false;
+    size_t npats = parse_patterns(args, pats, UARTX_MAX_EXPECT_PATTERNS, &mode_ok);
+    if (!mode_ok) {
+        append_err_json(out, UARTX_ERR_INVALID_ARG, "invalid_mode", "valid mode: literal, regex, glob");
+        return UARTX_ERR_INVALID_ARG;
+    }
     if (npats == 0u) {
         append_err_json(out, UARTX_ERR_INVALID_ARG, "missing_pattern", "provide 'pattern' string or 'patterns' array");
+        return UARTX_ERR_INVALID_ARG;
+    }
+    bool renc_ok = false;
+    uartx_encoding_t read_enc = uartx_encoding_parse(uartx_json_get_str(args, "read_encoding", "utf8"), &renc_ok);
+    if (!renc_ok) {
+        append_err_json(out, UARTX_ERR_INVALID_ARG, "invalid_encoding", "valid read_encoding: utf8, hex, base64");
         return UARTX_ERR_INVALID_ARG;
     }
     uint8_t *tx = NULL;
@@ -353,7 +397,7 @@ static uartx_err_t op_expect(uartx_mgr_t *mgr, const uartx_json_val_t *args, uar
     if (uartx_json_obj_get(args, "data") != NULL) {
         uartx_err_t berr = build_tx_payload(args, &tx, &tx_len);
         if (berr != UARTX_OK) {
-            append_err_json(out, berr, "invalid_payload", NULL);
+            append_err_json(out, berr, "invalid_payload", "check encoding (utf8|hex|base64), eol (none|lf|cr|crlf), and data format");
             return berr;
         }
     }
@@ -365,7 +409,7 @@ static uartx_err_t op_expect(uartx_mgr_t *mgr, const uartx_json_val_t *args, uar
     eo.num_patterns = npats;
     eo.timeout_ms = (uint32_t)uartx_json_get_u64(args, "timeout_ms", UARTX_DEFAULT_TIMEOUT_MS);
     eo.max_bytes = (size_t)uartx_json_get_u64(args, "max_bytes", 32768u);
-    eo.encoding = uartx_encoding_parse(uartx_json_get_str(args, "read_encoding", "utf8"), NULL);
+    eo.encoding = read_enc;
     eo.strip_ansi = uartx_json_get_bool(args, "strip_ansi", true);
     eo.skip_echo = uartx_json_get_bool(args, "skip_echo", false);
     eo.anchor_line = uartx_json_get_bool(args, "anchor_line", false);
@@ -414,8 +458,13 @@ static uartx_err_t op_search(uartx_mgr_t *mgr, const uartx_json_val_t *args, uar
         return UARTX_ERR_NOT_FOUND;
     }
     uartx_pattern_t pat;
-    if (parse_patterns(args, &pat, 1u) == 0u) {
-        append_err_json(out, UARTX_ERR_INVALID_ARG, "missing_pattern", "provide 'pattern' string");
+    bool mode_ok = false;
+    if (parse_patterns(args, &pat, 1u, &mode_ok) == 0u) {
+        if (!mode_ok) {
+            append_err_json(out, UARTX_ERR_INVALID_ARG, "invalid_mode", "valid mode: literal, regex, glob");
+        } else {
+            append_err_json(out, UARTX_ERR_INVALID_ARG, "missing_pattern", "provide 'pattern' string");
+        }
         return UARTX_ERR_INVALID_ARG;
     }
     size_t max_hits = (size_t)uartx_json_get_u64(args, "max_hits", 50u);
@@ -451,7 +500,14 @@ static uartx_err_t op_control(uartx_mgr_t *mgr, const uartx_json_val_t *args, ua
     uint32_t break_ms = (uint32_t)uartx_json_get_u64(args, "break_ms", 250u);
     bool flush_rx = uartx_json_get_bool(args, "flush_rx", false);
     bool flush_tx = uartx_json_get_bool(args, "flush_tx", false);
-    uartx_reset_profile_t reset = uartx_reset_profile_parse(uartx_json_get_str(args, "reset", "none"));
+    const char *reset_s = uartx_json_get_str(args, "reset", "none");
+    bool reset_ok = false;
+    uartx_reset_profile_t reset = uartx_reset_profile_parse(reset_s, &reset_ok);
+    if (!reset_ok) {
+        append_err_json(out, UARTX_ERR_INVALID_ARG, "invalid_reset_profile",
+                        "valid reset profiles: none, esp32, esp32_boot, arduino, rp2040_boot, stm32_boot, dtr, rts, break");
+        return UARTX_ERR_INVALID_ARG;
+    }
     uint32_t sigs = 0u;
     uartx_err_t err = uartx_session_control(
         s, dtr_v != NULL, uartx_json_get_bool(args, "dtr", false),

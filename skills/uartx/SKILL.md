@@ -61,11 +61,12 @@ Use `uartx` for all serial/UART hardware interaction. Never use interactive TUIs
   Pass `--capture session.log --capture-tx` (`capture_tx: true`) to log timestamped TX (`>>>`) and RX (`<<<`) lines with binary-safe `\xNN` escaping. TX capture is **off by default** so passwords or credentials sent over serial are never written to disk unless you explicitly enable it.
 - **Binary protocol framing (safe with embedded `0x00` bytes)**:
   Use `encoding: "hex"` (or `"base64"`). When `read_ms` is set on `uart_write` / `uartx send`, the response automatically uses the same encoding as the write unless `read_encoding` is overridden.
-- **Line endings**: Most AT modems & Zephyr/ESP-IDF shells expect `crlf` (`\r\n`); U-Boot & Linux serial consoles expect `lf` (`\n`).
+- **Line endings (unified across CLI, batch, and MCP)**: Pass symbolic names (`none`, `lf`, `cr`, `crlf`) or raw escapes (`\n`, `\r`, `\r\n`) consistently everywhere. Most AT modems & Zephyr/ESP-IDF shells expect `crlf`; U-Boot & Linux serial consoles expect `lf`.
 - **Bootloader entry**: Use `reset: "esp32_boot"`, `"stm32_boot"`, or `"rp2040_boot"`, then close the `uartx` session immediately before invoking an external flasher so the flasher can claim the port.
 
 ## 4. Safety & Error Handling
 
 - **Confirm port before writing**: Writing arbitrary bytes or toggling `DTR`/`RTS` on the wrong serial port can reset devices, enter bootloaders, or actuate hardware. Always match by discovered `vid_pid`, `serial`, or `chip` when multiple ports exist.
+- **Stale daemon check**: After upgrading the `uartx` binary, run `uartx daemon status` — if `version_mismatch: true`, run `uartx daemon stop` so the next command spawns the updated daemon.
 - **Actionable JSON errors**: Every response is valid UTF-8 JSON with `"ok": true|false`. On `"ok": false`, inspect `"error"`, `"reason"`/`"detail"`, `"line"`/`"col"` (for `parse_error`), and `"hint"` (for `busy`, `permission_denied`, `not_found`, `session_not_found`, `invalid_argument`).
 - **Garbled output**: `uartx` escapes invalid UTF-8 bytes as `\u00XX` so JSON never breaks. If you see `\u00XX` noise on a text console, the baud rate or parity is mismatched — close and re-open at the correct baud (common: `115200`, `921600`, `74880` for ESP8266 ROM, `9600`).

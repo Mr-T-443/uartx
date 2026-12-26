@@ -1,6 +1,6 @@
 # `uartx` — AI-Native High-Performance UART CLI, Daemon & MCP Toolkit
 
-`uartx` is a zero-dependency ISO C11 serial/UART communication toolkit built from scratch for AI/LLM agents and embedded engineers. One ~101 KiB PGO+LTO native binary provides a scriptable JSON CLI, an auto-spawning persistent multi-session daemon, and a native **Model Context Protocol (MCP `2026-07-28` + `2025-11-25`)** stdio server.
+`uartx` is a zero-dependency ISO C11 serial/UART communication toolkit built from scratch for AI/LLM agents and embedded engineers. One ~105 KiB PGO+LTO native binary provides a scriptable JSON CLI, an auto-spawning persistent multi-session daemon, and a native **Model Context Protocol (MCP `2026-07-28` + `2025-11-25`)** stdio server.
 
 ## Why `uartx`
 
@@ -21,6 +21,9 @@ make bench          # Run microbenchmark suite
 make install        # Install to /usr/local/bin/uartx
 make uninstall      # Stop daemon and remove binary
 ```
+
+
+> **Upgrading `uartx`?** Run `uartx daemon stop` after installing a new binary (or check `uartx daemon status` for `version_mismatch`) so the background daemon picks up the new version.
 
 ## AI Agent Integration
 
@@ -60,7 +63,7 @@ Every CLI command outputs compact single-line JSON (except `tail` in default pla
 | Modem control | `uartx control <session_id> [--dtr 0\|1] [--rts 0\|1] [--break] [--flush-rx] [--flush-tx] [--reset PROFILE]` |
 | Hardware reset | `uartx reset <session_id> <esp32\|esp32_boot\|arduino\|rp2040_boot\|stm32_boot\|dtr\|rts\|break>` |
 | Batch workflow | `uartx batch <json_file_or_->` (accepts multiline JSON `{"steps":[...]}` or bare `[...]`) |
-| Daemon control | `uartx daemon` / `uartx daemon stop` |
+| Daemon control | `uartx daemon` / `uartx daemon status` / `uartx daemon stop` |
 | MCP server | `uartx mcp [--daemon]` |
 
 ### Verified Examples
@@ -95,7 +98,7 @@ uartx batch - << 'EOF'
   "steps": [
     {"op": "control", "session_id": "esp0", "flush_rx": true, "reset": "esp32"},
     {"op": "expect",  "session_id": "esp0", "patterns": ["ready>", "panic", "Guru Meditation"], "timeout_ms": 5000},
-    {"op": "expect",  "session_id": "esp0", "data": "AT", "eol": "\r\n", "pattern": "OK", "at_tail": true, "timeout_ms": 1000}
+    {"op": "expect",  "session_id": "esp0", "data": "AT", "eol": "crlf", "pattern": "OK", "at_tail": true, "timeout_ms": 1000}
   ]
 }
 EOF

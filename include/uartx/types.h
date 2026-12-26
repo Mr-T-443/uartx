@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define UARTX_VERSION "1.0.2"
+#define UARTX_VERSION "1.0.3"
 #define UARTX_NAME "uartx"
 
 /* Centralized compile-time limits */
@@ -141,9 +141,11 @@ static inline void uartx_port_cfg_default(uartx_port_cfg_t *cfg) {
 const char *uartx_err_str(uartx_err_t err);
 const char *uartx_state_str(uartx_state_t state);
 const char *uartx_reset_profile_str(uartx_reset_profile_t profile);
-uartx_reset_profile_t uartx_reset_profile_parse(const char *s);
+uartx_reset_profile_t uartx_reset_profile_parse(const char *s, bool *ok);
 uartx_parity_t uartx_parity_parse(const char *s, bool *ok);
 uartx_flow_t uartx_flow_parse(const char *s, bool *ok);
 uartx_encoding_t uartx_encoding_parse(const char *s, bool *ok);
+uartx_match_mode_t uartx_match_mode_parse(const char *s, bool *ok);
+bool uartx_eol_resolve(const char *s, const char **out_bytes, size_t *out_len);
 
 #endif /* UARTX_TYPES_H */

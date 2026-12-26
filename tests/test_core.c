@@ -224,12 +224,41 @@ static void test_matcher_and_usb_db(void) {
     puts("[PASS] test_matcher_and_usb_db");
 }
 
+static void test_shared_validators(void) {
+    const char *eb = NULL;
+    size_t el = 99u;
+    assert(uartx_eol_resolve("", &eb, &el) && el == 0u);
+    assert(uartx_eol_resolve("none", &eb, &el) && el == 0u);
+    assert(uartx_eol_resolve("lf", &eb, &el) && el == 1u && eb[0] == '\n');
+    assert(uartx_eol_resolve("LF", &eb, &el) && el == 1u && eb[0] == '\n');
+    assert(uartx_eol_resolve("\n", &eb, &el) && el == 1u && eb[0] == '\n');
+    assert(uartx_eol_resolve("cr", &eb, &el) && el == 1u && eb[0] == '\r');
+    assert(uartx_eol_resolve("\r", &eb, &el) && el == 1u && eb[0] == '\r');
+    assert(uartx_eol_resolve("crlf", &eb, &el) && el == 2u && memcmp(eb, "\r\n", 2u) == 0);
+    assert(uartx_eol_resolve("\r\n", &eb, &el) && el == 2u && memcmp(eb, "\r\n", 2u) == 0);
+    assert(!uartx_eol_resolve("bogus", &eb, &el));
+    assert(!uartx_eol_resolve("lf ", &eb, &el));
+
+    bool ok = false;
+    assert(uartx_reset_profile_parse("esp32", &ok) == UARTX_RESET_ESP32 && ok);
+    assert(uartx_reset_profile_parse("none", &ok) == UARTX_RESET_NONE && ok);
+    assert(uartx_reset_profile_parse("bogus_profile", &ok) == UARTX_RESET_NONE && !ok);
+    assert(uartx_reset_profile_parse("", &ok) == UARTX_RESET_NONE && !ok);
+
+    assert(uartx_match_mode_parse("literal", &ok) == UARTX_MATCH_LITERAL && ok);
+    assert(uartx_match_mode_parse("regex", &ok) == UARTX_MATCH_REGEX && ok);
+    assert(uartx_match_mode_parse("glob", &ok) == UARTX_MATCH_GLOB && ok);
+    assert(uartx_match_mode_parse("bogus", &ok) == UARTX_MATCH_LITERAL && !ok);
+    puts("[PASS] test_shared_validators (EOL, reset profiles, match modes)");
+}
+
 int main(void) {
     test_timer_wraparound();
     test_ringbuf_property_and_wrap();
     test_codecs_roundtrip_fuzz();
     test_json_parser_adversarial();
     test_matcher_and_usb_db();
+    test_shared_validators();
     puts("ALL CORE UNIT + PROPERTY + FUZZ TESTS PASSED!");
     return 0;
 }

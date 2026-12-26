@@ -24,6 +24,6 @@ Use `uartx` (via MCP `uart_*` tools if configured, otherwise via `uartx` CLI) fo
    - Use `encoding: "hex"` or `"base64"` (`--enc hex|base64`) for binary frames (handles embedded `0x00` bytes cleanly).
    - Enable bidirectional TX+RX capture only when needed with `--capture <file> --capture-tx` (`capture_tx: true`, off by default to avoid logging passwords).
    - Use `uart_control` / `uartx control` / `uartx reset <id> <profile>` for DTR/RTS lines, `BREAK`, buffer flushes, and reset profiles (`esp32`, `esp32_boot`, `arduino`, `rp2040_boot`, `stm32_boot`, `dtr`, `rts`, `break`).
-6. **Safety & errors**: Always verify the target port (`vid_pid`, `serial`, `chip`) before writing or toggling DTR/RTS. All outputs are strict JSON (`{"ok": true|false, ...}`) with actionable `error`, `line`/`col` (on `parse_error`), and `hint` fields; if text output contains `\u00XX` escapes, suspect a baud/parity mismatch and reopen at the correct rate.
+6. **Safety & errors**: Always verify the target port (`vid_pid`, `serial`, `chip`) before writing or toggling DTR/RTS. EOL values (`none`, `lf`, `cr`, `crlf`, or raw `\n`/`\r`/`\r\n`) work identically across CLI, batch, and MCP. All outputs are strict JSON (`{"ok": true|false, ...}`) with actionable `error`, `line`/`col` (on `parse_error`), and `hint` fields (run `uartx daemon status` if a newly upgraded binary behaves unexpectedly); if text output contains `\u00XX` escapes, suspect a baud/parity mismatch and reopen at the correct rate.
 
 ```

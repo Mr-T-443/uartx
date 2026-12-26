@@ -69,7 +69,7 @@ const char *uartx_reset_profile_str(uartx_reset_profile_t profile) {
     return k_names[idx];
 }
 
-uartx_reset_profile_t uartx_reset_profile_parse(const char *s) {
+uartx_reset_profile_t uartx_reset_profile_parse(const char *s, bool *ok) {
     static const struct {
         const char           *name;
         uartx_reset_profile_t val;
@@ -88,8 +88,11 @@ uartx_reset_profile_t uartx_reset_profile_parse(const char *s) {
         {"stm32",       UARTX_RESET_STM32_BOOT},
         {"break",       UARTX_RESET_BREAK}
     };
+    if (ok != NULL) *ok = false;
+    if (s == NULL) return UARTX_RESET_NONE;
     for (size_t i = 0; i < sizeof(k_map) / sizeof(k_map[0]); i++) {
         if (eq_nocase(s, k_map[i].name)) {
+            if (ok != NULL) *ok = true;
             return k_map[i].val;
         }
     }
@@ -151,4 +154,37 @@ uartx_encoding_t uartx_encoding_parse(const char *s, bool *ok) {
         *ok = false;
     }
     return UARTX_ENC_UTF8;
+}
+
+uartx_match_mode_t uartx_match_mode_parse(const char *s, bool *ok) {
+    if (ok != NULL) *ok = true;
+    if (eq_nocase(s, "literal")) return UARTX_MATCH_LITERAL;
+    if (eq_nocase(s, "regex"))   return UARTX_MATCH_REGEX;
+    if (eq_nocase(s, "glob"))    return UARTX_MATCH_GLOB;
+    if (ok != NULL) *ok = false;
+    return UARTX_MATCH_LITERAL;
+}
+
+bool uartx_eol_resolve(const char *s, const char **out_bytes, size_t *out_len) {
+    if (s == NULL || s[0] == '\0' || eq_nocase(s, "none")) {
+        if (out_bytes != NULL) *out_bytes = "";
+        if (out_len != NULL) *out_len = 0u;
+        return true;
+    }
+    if (eq_nocase(s, "lf") || strcmp(s, "\n") == 0) {
+        if (out_bytes != NULL) *out_bytes = "\n";
+        if (out_len != NULL) *out_len = 1u;
+        return true;
+    }
+    if (eq_nocase(s, "cr") || strcmp(s, "\r") == 0) {
+        if (out_bytes != NULL) *out_bytes = "\r";
+        if (out_len != NULL) *out_len = 1u;
+        return true;
+    }
+    if (eq_nocase(s, "crlf") || strcmp(s, "\r\n") == 0) {
+        if (out_bytes != NULL) *out_bytes = "\r\n";
+        if (out_len != NULL) *out_len = 2u;
+        return true;
+    }
+    return false;
 }
