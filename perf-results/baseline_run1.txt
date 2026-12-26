@@ -1,0 +1,9 @@
+cc -std=c11 -Iinclude -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion -O3 -flto=auto -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections src/types.c src/time_util.c src/ringbuf.c src/usb_db.c src/codec.c src/json.c src/matcher.c src/hal_posix.c src/hal_win32.c src/session.c src/dispatch.c src/ipc.c src/mcp.c src/cli.c src/main.c -o build/uartx -O3 -flto=auto -Wl,--gc-sections -lm
+cc -std=c11 -Iinclude -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion -O3 -flto=auto -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections src/types.c src/time_util.c src/ringbuf.c src/usb_db.c src/codec.c src/json.c src/matcher.c src/hal_posix.c src/hal_win32.c src/session.c src/dispatch.c src/ipc.c src/mcp.c src/cli.c bench/bench_uartx.c -o build/bench_uartx -O3 -flto=auto -Wl,--gc-sections -lm
+./build/bench_uartx
+ringbuf_rw_4k:   39.54 GiB/s (19.30 ms for 200000 iters)
+hex_enc_dec_8k:  232.6 MiB/s (671.65 ms)
+b64_enc_dec_8k:  426.2 MiB/s (366.58 ms)
+strip_ansi_64k:  3045.4 MiB/s (102.61 ms)
+bmh_match_64k:   4114.8 MiB/s (75.95 ms)
+json_rt_rpc:     535458 ops/s (1.87 us/op, 186.76 ms)

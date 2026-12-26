@@ -1,0 +1,25 @@
+Flat profile:
+
+Each sample counts as 0.01 seconds.
+  %   cumulative   self              self     total           
+ time   seconds   seconds    calls  us/call  us/call  name    
+ 71.54      1.03     1.03    40000    25.75    25.75  uartx_usb_enrich_port
+  9.72      1.17     0.14     5000    28.00    28.00  uartx_strip_ansi
+  6.95      1.27     0.10    20000     5.00     5.00  uartx_hex_encode
+  5.56      1.35     0.08   105000     0.76     1.05  uartx_json_serialize
+  2.78      1.39     0.04    20000     2.00     2.00  uartx_b64_encode
+  0.69      1.40     0.01  6400000     0.00     0.00  uartx_sb_append_mem
+  0.69      1.41     0.01  2100000     0.00     0.00  parse_string_raw
+  0.69      1.42     0.01  2100000     0.00     0.01  uartx_sb_append_json_str
+  0.69      1.43     0.01   300000     0.03     0.03  uartx_sb_append_str
+  0.69      1.44     0.01   200000     0.05     0.05  uartx_rb_write
+  0.00      1.44     0.00 15900000     0.00     0.00  uartx_sb_append_char
+  0.00      1.44     0.00  2100001     0.00     0.00  uartx_sb_init
+  0.00      1.44     0.00  1200000     0.00     0.00  uartx_sb_append_json_cstr
+  0.00      1.44     0.00   200000     0.00     0.05  uartx_json_free
+  0.00      1.44     0.00   200000     0.00     0.00  uartx_rb_read_from
+  0.00      1.44     0.00   100000     0.00     0.05  uartx_json_parse
+  0.00      1.44     0.00   100000     0.00     0.00  uartx_sb_clear
+  0.00      1.44     0.00    20000     0.00     0.00  uartx_b64_decode
+  0.00      1.44     0.00    20000     0.00     0.00  uartx_hex_decode
+  0.00      1.44     0.00     5000     0.00     1.05  uartx_match_one

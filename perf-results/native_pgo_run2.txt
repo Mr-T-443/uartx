@@ -1,0 +1,6 @@
+ringbuf_rw_4k:   39.52 GiB/s (19.30 ms for 200000 iters)
+hex_enc_dec_8k:  802.2 MiB/s (194.79 ms)
+b64_enc_dec_8k:  1069.6 MiB/s (146.08 ms)
+strip_ansi_64k:  3951.1 MiB/s (79.09 ms)
+bmh_match_64k:   121522.1 MiB/s (2.57 ms)
+json_rt_rpc:     988272 ops/s (1.01 us/op, 101.19 ms)
