@@ -23,7 +23,7 @@ make uninstall      # Stop daemon and remove binary
 ```
 
 
-> **Upgrading `uartx`?** Run `uartx daemon stop` after installing a new binary (or check `uartx daemon status` for `version_mismatch`) so the background daemon picks up the new version.
+> **Upgrading `uartx` safely?** Run `uartx daemon status` to check `pid`, `active_sessions`, and `version_mismatch`. Run `uartx daemon restart` to upgrade safely once active sessions are closed (it refuses to interrupt live sessions unless `--force` is passed).
 
 ## AI Agent Integration
 
@@ -63,8 +63,17 @@ Every CLI command outputs compact single-line JSON (except `tail` in default pla
 | Modem control | `uartx control <session_id> [--dtr 0\|1] [--rts 0\|1] [--break] [--flush-rx] [--flush-tx] [--reset PROFILE]` |
 | Hardware reset | `uartx reset <session_id> <esp32\|esp32_boot\|arduino\|rp2040_boot\|stm32_boot\|dtr\|rts\|break>` |
 | Batch workflow | `uartx batch <json_file_or_->` (accepts multiline JSON `{"steps":[...]}` or bare `[...]`) |
-| Daemon control | `uartx daemon` / `uartx daemon status` / `uartx daemon stop` |
+| Daemon control | `uartx daemon` / `uartx daemon status` / `uartx daemon stop` / `uartx daemon restart [--force]` |
 | MCP server | `uartx mcp [--daemon]` |
+
+
+### Exit Codes & JSON Contract
+
+Every CLI command (including `daemon stop`, `daemon status`, and `daemon restart`) outputs valid UTF-8 JSON (except `tail` in plain-text mode; pass `--json` for NDJSON) with consistent exit codes:
+
+- **`0`**: Success (`"ok": true`; for `batch`, `"ok": true` and `"all_ok": true`).
+- **`1`**: Operational/runtime failure (`not_found`, `busy`, `io_error`, `disconnected`, `limit_exceeded`, or `batch` with `"all_ok": false`).
+- **`2`**: Usage, argument, or parse error (`invalid_argument` or `parse_error`, including invalid JSON, invalid regex, invalid hex, invalid reset profile, or non-numeric flags).
 
 ### Verified Examples
 

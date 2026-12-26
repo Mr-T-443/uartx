@@ -82,6 +82,7 @@ typedef struct {
     uartx_encoding_t       encoding;
     bool                   strip_ansi;
     bool                   from_cursor;
+    bool                  at_tail;
     uint64_t               cursor;
     bool                   skip_echo;   /* Skip echoed command line before matching */
     bool                   anchor_line; /* Only match patterns at start of line */

@@ -368,6 +368,26 @@ static size_t parse_patterns(const uartx_json_val_t *args, uartx_pattern_t *pats
     return n;
 }
 
+static uartx_err_t validate_patterns_or_err(const uartx_pattern_t *pats, size_t npats,
+                                            uartx_strbuf_t *out) {
+    char rerr[128];
+    for (size_t i = 0u; i < npats; i++) {
+        uartx_err_t verr = uartx_validate_pattern(&pats[i], rerr, sizeof(rerr));
+        if (verr != UARTX_OK) {
+            uartx_sb_clear(out);
+            uartx_sb_append_str(out, "{\"ok\":false,\"error\":");
+            uartx_sb_append_json_cstr(out, uartx_err_str(verr));
+            uartx_sb_append_str(out, ",\"detail\":\"invalid_regex\",\"reason\":");
+            uartx_sb_append_json_cstr(out, rerr[0] != '\0' ? rerr : "regex compilation failed");
+            uartx_sb_append_str(out, ",\"pattern\":");
+            uartx_sb_append_json_str(out, pats[i].pattern, pats[i].pattern_len);
+            uartx_sb_append_char(out, '}');
+            return verr;
+        }
+    }
+    return UARTX_OK;
+}
+
 static uartx_err_t op_expect(uartx_mgr_t *mgr, const uartx_json_val_t *args, uartx_strbuf_t *out) {
     const char *sid = uartx_json_get_str(args, "session_id", NULL);
     uartx_session_t *s = uartx_mgr_find(mgr, sid);
@@ -386,6 +406,8 @@ static uartx_err_t op_expect(uartx_mgr_t *mgr, const uartx_json_val_t *args, uar
         append_err_json(out, UARTX_ERR_INVALID_ARG, "missing_pattern", "provide 'pattern' string or 'patterns' array");
         return UARTX_ERR_INVALID_ARG;
     }
+    uartx_err_t pverr = validate_patterns_or_err(pats, npats, out);
+    if (pverr != UARTX_OK) return pverr;
     bool renc_ok = false;
     uartx_encoding_t read_enc = uartx_encoding_parse(uartx_json_get_str(args, "read_encoding", "utf8"), &renc_ok);
     if (!renc_ok) {
@@ -414,6 +436,7 @@ static uartx_err_t op_expect(uartx_mgr_t *mgr, const uartx_json_val_t *args, uar
     eo.skip_echo = uartx_json_get_bool(args, "skip_echo", false);
     eo.anchor_line = uartx_json_get_bool(args, "anchor_line", false);
     bool at_tail = uartx_json_get_bool(args, "at_tail", false);
+    eo.at_tail = at_tail;
     if (!at_tail && uartx_json_obj_get(args, "cursor") != NULL) {
         eo.from_cursor = true;
         eo.cursor = uartx_json_get_u64(args, "cursor", 0u);
@@ -467,6 +490,8 @@ static uartx_err_t op_search(uartx_mgr_t *mgr, const uartx_json_val_t *args, uar
         }
         return UARTX_ERR_INVALID_ARG;
     }
+    uartx_err_t pverr = validate_patterns_or_err(&pat, 1u, out);
+    if (pverr != UARTX_OK) return pverr;
     size_t max_hits = (size_t)uartx_json_get_u64(args, "max_hits", 50u);
     bool strip_ansi = uartx_json_get_bool(args, "strip_ansi", true);
     uartx_strbuf_t arr;
@@ -537,10 +562,19 @@ static uartx_err_t op_batch(uartx_mgr_t *mgr, const uartx_json_val_t *args, uart
                         "expected {\"steps\":[{\"op\":\"...\",...}]} or a JSON array of step objects");
         return UARTX_ERR_INVALID_ARG;
     }
+    if (steps->as.arr.len > UARTX_MAX_BATCH_STEPS) {
+        uartx_sb_clear(out);
+        uartx_sb_append_str(out, "{\"ok\":false,\"error\":\"limit_exceeded\",\"detail\":\"batch_too_large\",\"max_steps\":");
+        uartx_sb_append_u64(out, (uint64_t)UARTX_MAX_BATCH_STEPS);
+        uartx_sb_append_str(out, ",\"received\":");
+        uartx_sb_append_u64(out, (uint64_t)steps->as.arr.len);
+        uartx_sb_append_str(out, ",\"hint\":\"split into batches of <= 256 steps\"}");
+        return UARTX_ERR_LIMIT;
+    }
     uartx_sb_append_str(out, "{\"ok\":true,\"acks\":[");
     size_t executed = 0u;
     bool all_ok = true;
-    for (size_t i = 0u; i < steps->as.arr.len && i < UARTX_MAX_BATCH_STEPS; i++) {
+    for (size_t i = 0u; i < steps->as.arr.len; i++) {
         const uartx_json_val_t *st = steps->as.arr.items[i];
         const char *op = uartx_json_get_str(st, "op", "");
         if (i > 0u) uartx_sb_append_char(out, ',');

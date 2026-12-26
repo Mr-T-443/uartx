@@ -89,7 +89,11 @@ static void handle_client_fd(uartx_mgr_t *mgr, int cfd, bool *shutdown_req) {
                 uartx_sb_append_str(&resp, "{\"ok\":true,\"shutdown\":true}");
                 *shutdown_req = true;
             } else if (strcmp(op, "ping") == 0) {
-                uartx_sb_append_str(&resp, "{\"ok\":true,\"pong\":true,\"version\":\"" UARTX_VERSION "\"}");
+                uartx_sb_append_str(&resp, "{\"ok\":true,\"pong\":true,\"version\":\"" UARTX_VERSION "\",\"pid\":");
+                uartx_sb_append_u64(&resp, (uint64_t)getpid());
+                uartx_sb_append_str(&resp, ",\"active_sessions\":");
+                uartx_sb_append_u64(&resp, (uint64_t)mgr->count);
+                uartx_sb_append_char(&resp, '}');
             } else {
                 (void)uartx_dispatch_op(mgr, op, args != NULL ? args : doc, &resp);
             }

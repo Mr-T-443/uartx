@@ -1,3 +1,4 @@
+#include <stdio.h>
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -140,6 +141,35 @@ static uartx_err_t match_regex(const uint8_t *data, size_t data_len,
 #endif
 }
 
+uartx_err_t uartx_validate_pattern(const uartx_pattern_t *pat,
+                                   char *err_buf,
+                                   size_t err_cap) {
+    if (err_buf != NULL && err_cap > 0u) err_buf[0] = '\0';
+    if (pat == NULL || pat->pattern == NULL) return UARTX_ERR_INVALID_ARG;
+    if (pat->mode != UARTX_MATCH_REGEX) return UARTX_OK;
+#if !defined(_WIN32)
+    char *zpat = (char *)malloc(pat->pattern_len + 1u);
+    if (zpat == NULL) return UARTX_ERR_NOMEM;
+    memcpy(zpat, pat->pattern, pat->pattern_len);
+    zpat[pat->pattern_len] = '\0';
+    regex_t re;
+    int flags = REG_EXTENDED | REG_NEWLINE | (pat->case_insensitive ? REG_ICASE : 0);
+    int rc = regcomp(&re, zpat, flags);
+    free(zpat);
+    if (rc != 0) {
+        if (err_buf != NULL && err_cap > 0u) {
+            regerror(rc, &re, err_buf, err_cap);
+        }
+        return UARTX_ERR_PARSE;
+    }
+    regfree(&re);
+    return UARTX_OK;
+#else
+    if (err_buf != NULL && err_cap > 0u) snprintf(err_buf, err_cap, "regex unsupported on win32");
+    return UARTX_ERR_UNSUPPORTED;
+#endif
+}
+
 uartx_err_t uartx_match_one(const uint8_t *data,
                             size_t data_len,
                             const uartx_pattern_t *pat,
@@ -202,17 +232,52 @@ uartx_err_t uartx_search_lines(const uint8_t *data,
                                size_t *hits_found) {
     if (pat == NULL || hits_found == NULL) return UARTX_ERR_INVALID_ARG;
     *hits_found = 0u;
+    uartx_err_t verr = uartx_validate_pattern(pat, NULL, 0u);
+    if (verr != UARTX_OK) return verr;
+#if !defined(_WIN32)
+    regex_t re;
+    bool use_re = false;
+    if (pat->mode == UARTX_MATCH_REGEX) {
+        char *zpat = (char *)malloc(pat->pattern_len + 1u);
+        if (zpat == NULL) return UARTX_ERR_NOMEM;
+        memcpy(zpat, pat->pattern, pat->pattern_len);
+        zpat[pat->pattern_len] = '\0';
+        int flags = REG_EXTENDED | REG_NEWLINE | (pat->case_insensitive ? REG_ICASE : 0);
+        int rc = regcomp(&re, zpat, flags);
+        free(zpat);
+        if (rc != 0) return UARTX_ERR_PARSE;
+        use_re = true;
+    }
+#endif
     size_t line_no = 1u;
     size_t pos = 0u;
+    uartx_err_t ret = UARTX_OK;
     while (pos < data_len && *hits_found < max_hits) {
         const uint8_t *nl = (const uint8_t *)memchr(data + pos, '\n', data_len - pos);
         size_t end = (nl != NULL) ? (size_t)(nl - data) : data_len;
         size_t line_len = end - pos;
         if (line_len > 0u && data[pos + line_len - 1u] == '\r') line_len--;
-        uartx_match_result_t mr;
-        uartx_err_t err = uartx_match_one(data + pos, line_len, pat, &mr);
-        if (err != UARTX_OK) return err;
-        if (mr.matched && hits != NULL) {
+        bool matched = false;
+#if !defined(_WIN32)
+        if (use_re) {
+            char *zline = (char *)malloc(line_len + 1u);
+            if (zline == NULL) { ret = UARTX_ERR_NOMEM; break; }
+            for (size_t k = 0u; k < line_len; k++) {
+                zline[k] = (data[pos + k] == 0u) ? ' ' : (char)data[pos + k];
+            }
+            zline[line_len] = '\0';
+            regmatch_t m;
+            matched = (regexec(&re, zline, 1u, &m, 0) == 0 && m.rm_so >= 0);
+            free(zline);
+        } else
+#endif
+        {
+            uartx_match_result_t mr;
+            ret = uartx_match_one(data + pos, line_len, pat, &mr);
+            if (ret != UARTX_OK) break;
+            matched = mr.matched;
+        }
+        if (matched && hits != NULL) {
             hits[*hits_found].line_num = line_no;
             hits[*hits_found].offset = pos;
             hits[*hits_found].len = line_len;
@@ -221,5 +286,8 @@ uartx_err_t uartx_search_lines(const uint8_t *data,
         pos = (end < data_len) ? (end + 1u) : data_len;
         line_no++;
     }
-    return UARTX_OK;
+#if !defined(_WIN32)
+    if (use_re) regfree(&re);
+#endif
+    return ret;
 }

@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define UARTX_VERSION "1.0.3"
+#define UARTX_VERSION "1.0.4"
 #define UARTX_NAME "uartx"
 
 /* Centralized compile-time limits */
@@ -23,7 +23,7 @@
 #define UARTX_RECONNECT_MIN_MS      200u
 #define UARTX_RECONNECT_MAX_MS      10000u
 #define UARTX_MAX_EXPECT_PATTERNS   16u
-#define UARTX_MAX_BATCH_STEPS       64u
+#define UARTX_MAX_BATCH_STEPS       256u
 #define UARTX_MAX_JSON_DEPTH        32u
 #define UARTX_MAX_IPC_FRAME_BYTES   (4u * 1024u * 1024u)
 

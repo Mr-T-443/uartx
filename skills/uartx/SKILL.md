@@ -17,7 +17,7 @@ Use `uartx` for all serial/UART hardware interaction. Never use interactive TUIs
    - **Prompt/command interaction**: Use `uart_expect` / `uartx expect` with `--send` + `--eol` + `--at-tail --skip-echo --anchor-line` so send + wait + match happens in ONE call.
    - **Fire-and-read**: Use `uart_write` with `at_tail: true, read_ms: 300, idle_ms: 50` (or `uartx send ... --at-tail --read-ms 300 --idle-ms 50`).
    - **Live monitoring**: Use `uartx tail <id> --follow --timeout-ms 10000 --idle-ms 2000` for real-time output without requiring file capture.
-   - **Multi-step sequences** (reset → wait for boot → run commands): Use `uart_batch` / `uartx batch -` (supports pretty-printed multiline JSON `{"steps":[...]}` or bare array `[...]`) for up to 64 atomic steps with structured per-step ACKs.
+   - **Multi-step sequences** (reset → wait for boot → run commands): Use `uart_batch` / `uartx batch -` (supports pretty-printed multiline JSON `{"steps":[...]}` or bare array `[...]`) for up to 256 atomic steps (batches > 256 steps are rejected up front with `limit_exceeded`, never truncated) with structured per-step ACKs.
 6. **Never dump giant logs**: Use `uart_search` / `uartx search <id> <regex> --mode regex` to find errors, panics, IP addresses, or boot markers in the ring buffer before pulling raw bytes.
 7. **Clean up when done**: Call `uart_close` / `uartx close <id>` when finished so the physical port is released for flashers (`esptool`, `openocd`, `probe-rs`).
 
@@ -67,6 +67,6 @@ Use `uartx` for all serial/UART hardware interaction. Never use interactive TUIs
 ## 4. Safety & Error Handling
 
 - **Confirm port before writing**: Writing arbitrary bytes or toggling `DTR`/`RTS` on the wrong serial port can reset devices, enter bootloaders, or actuate hardware. Always match by discovered `vid_pid`, `serial`, or `chip` when multiple ports exist.
-- **Stale daemon check**: After upgrading the `uartx` binary, run `uartx daemon status` — if `version_mismatch: true`, run `uartx daemon stop` so the next command spawns the updated daemon.
-- **Actionable JSON errors**: Every response is valid UTF-8 JSON with `"ok": true|false`. On `"ok": false`, inspect `"error"`, `"reason"`/`"detail"`, `"line"`/`"col"` (for `parse_error`), and `"hint"` (for `busy`, `permission_denied`, `not_found`, `session_not_found`, `invalid_argument`).
+- **Safe daemon upgrades**: Run `uartx daemon status` to inspect `pid`, `active_sessions`, and `version_mismatch`. Run `uartx daemon restart` when ready—it refuses to interrupt active sessions unless `--force` is passed. `daemon stop` always returns JSON (`was_running: true|false`).
+- **Actionable JSON errors & exit codes**: Every response is valid UTF-8 JSON with consistent exit codes (`0` = success, `1` = runtime error / `batch` `all_ok: false`, `2` = `invalid_argument` / `parse_error` including invalid regex or JSON). Inspect `"error"`, `"detail"`, `"reason"`, `"line"`/`"col"`, and `"hint"`.
 - **Garbled output**: `uartx` escapes invalid UTF-8 bytes as `\u00XX` so JSON never breaks. If you see `\u00XX` noise on a text console, the baud rate or parity is mismatched — close and re-open at the correct baud (common: `115200`, `921600`, `74880` for ESP8266 ROM, `9600`).

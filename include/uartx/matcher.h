@@ -17,6 +17,11 @@ typedef struct {
     size_t match_end;
 } uartx_match_result_t;
 
+/* Validate pattern syntax (especially POSIX regex) before execution */
+uartx_err_t uartx_validate_pattern(const uartx_pattern_t *pat,
+                                   char *err_buf,
+                                   size_t err_cap);
+
 /* Match a single pattern against data[0..data_len] */
 uartx_err_t uartx_match_one(const uint8_t *data,
                             size_t data_len,

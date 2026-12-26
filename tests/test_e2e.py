@@ -430,25 +430,35 @@ def test_v103_qa_regressions(bin_path):
             # Invalid EOL must be rejected across CLI and batch
             p_bad_eol = run_cli_raw(bin_path, sock, ["send", "g1", "hi", "--eol", "bogus"])
             assert p_bad_eol.returncode != 0 and json.loads(p_bad_eol.stdout)["error"] == "invalid_argument"
-            b_bad_eol = run_cli(bin_path, sock, ["batch", "-"], stdin_data='[{"op":"write","session_id":"g1","data":"hi","eol":"bogus"}]')
+            def expect_err(args, expected_rc, expected_err, inp=None):
+                pr = run_cli_raw(bin_path, sock, args, stdin_data=inp)
+                assert pr.returncode == expected_rc, f"Expected rc={expected_rc}, got {pr.returncode}: {args} out={pr.stdout}"
+                body = json.loads(pr.stdout)
+                if expected_err:
+                    assert body.get("error") == expected_err or (body.get("all_ok") is False), body
+                return body
+
+            b_bad_eol = expect_err(["batch", "-"], 1, None, inp='[{"op":"write","session_id":"g1","data":"hi","eol":"bogus"}]')
             assert b_bad_eol["all_ok"] is False and b_bad_eol["acks"][0]["result"]["error"] == "invalid_argument"
 
             # 2. Bare JSON array [...] support (single-line and multiline)
             b_arr = run_cli(bin_path, sock, ["batch", "-"], stdin_data='[\n  {"op":"sleep","ms":1},\n  {"op":"write","session_id":"g1","data":"ok","eol":"cr"}\n]\n')
             assert b_arr["ok"] is True and b_arr["all_ok"] is True and b_arr["executed"] == 2
 
-            # 3. Invalid reset profiles & invalid enums MUST fail with invalid_argument before touching hardware
-            r_bogus = run_cli(bin_path, sock, ["control", "g1", "--reset", "bogus_profile"])
-            assert r_bogus["ok"] is False and r_bogus["error"] == "invalid_argument" and r_bogus["detail"] == "invalid_reset_profile"
-            r_bogus2 = run_cli(bin_path, sock, ["reset", "g1", "bogus_profile"])
-            assert r_bogus2["ok"] is False and r_bogus2["error"] == "invalid_argument"
-            assert run_cli(bin_path, sock, ["read", "g1", "--enc", "bogus"])["error"] == "invalid_argument"
-            assert run_cli(bin_path, sock, ["search", "g1", "foo", "--mode", "bogus"])["error"] == "invalid_argument"
-            assert run_cli(bin_path, sock, ["expect", "g1", "foo", "--mode", "bogus"])["error"] == "invalid_argument"
-            assert run_cli(bin_path, sock, ["open", spath, "--id", "badp", "--parity", "bogus"])["error"] == "invalid_argument"
-            assert run_cli(bin_path, sock, ["open", spath, "--id", "badf", "--flow", "bogus"])["error"] == "invalid_argument"
-            p_bad_dtr = run_cli_raw(bin_path, sock, ["control", "g1", "--dtr", "bogus"])
-            assert p_bad_dtr.returncode != 0 and json.loads(p_bad_dtr.stdout)["error"] == "invalid_argument"
+            # 3. Invalid reset profiles, hex, numeric flags, & invalid enums MUST fail with exit code 2
+            r_bogus = expect_err(["control", "g1", "--reset", "bogus_profile"], 2, "invalid_argument")
+            assert r_bogus["detail"] == "invalid_reset_profile"
+            expect_err(["reset", "g1", "bogus_profile"], 2, "invalid_argument")
+            expect_err(["read", "g1", "--enc", "bogus"], 2, "invalid_argument")
+            expect_err(["search", "g1", "foo", "--mode", "bogus"], 2, "invalid_argument")
+            expect_err(["expect", "g1", "foo", "--mode", "bogus"], 2, "invalid_argument")
+            expect_err(["open", spath, "--id", "badp", "--parity", "bogus"], 2, "invalid_argument")
+            expect_err(["open", spath, "--id", "badf", "--flow", "bogus"], 2, "invalid_argument")
+            expect_err(["open", spath, "--id", "badb", "--baud", "abc"], 2, "invalid_argument")
+            expect_err(["read", "g1", "--timeout-ms", "-5"], 2, "invalid_argument")
+            expect_err(["send", "g1", "zzzz", "--enc", "hex"], 2, "parse_error")
+            expect_err(["read", "nonexistent_session"], 1, "not_found")
+            expect_err(["control", "g1", "--dtr", "bogus"], 2, "invalid_argument")
 
             # 4. Tail byte retrieval: exact last 80 bytes even when default_cursor is at head, plus wraparound!
             # Drain existing bytes to establish clean baseline
@@ -493,10 +503,101 @@ def test_v103_qa_regressions(bin_path):
     print("[PASS] test_v103_qa_regressions (EOL, bare array, strict validation, tail + 256KiB wraparound)")
 
 
+
+
+def test_v104_qa_sweep(bin_path):
+    """Exhaustive QA sweep for all 6 v1.0.3 issues: anchor-line, batch limit, regex errors, daemon JSON, exit codes, safe restart."""
+    mfd, sfd = pty.openpty()
+    spath = os.ttyname(sfd)
+    with tempfile.TemporaryDirectory() as tmp:
+        sock = os.path.join(tmp, "qa104.sock")
+        try:
+            # Daemon stop when NOT running must return valid JSON + exit 0
+            p_stop0 = run_cli_raw(bin_path, sock, ["daemon", "stop"])
+            assert p_stop0.returncode == 0, p_stop0.stderr
+            j_stop0 = json.loads(p_stop0.stdout)
+            assert j_stop0["ok"] is True and j_stop0["stopped"] is True and j_stop0["was_running"] is False
+
+            # Open session
+            assert run_cli(bin_path, sock, ["open", spath, "--id", "qa", "--baud", "115200"])["ok"] is True
+
+            # #3 Invalid regex on EMPTY buffer -> parse_error, exit 2
+            p_re_empty = run_cli_raw(bin_path, sock, ["search", "qa", "[unclosed", "--mode", "regex"])
+            assert p_re_empty.returncode == 2, f"rc={p_re_empty.returncode} out={p_re_empty.stdout}"
+            jre = json.loads(p_re_empty.stdout)
+            assert jre["ok"] is False and jre["error"] == "parse_error" and jre["detail"] == "invalid_regex" and len(jre["reason"]) > 0
+
+            # #3 Invalid regex on expect (both normal and --anchor-line) -> immediate parse_error, exit 2
+            for extra in ([], ["--anchor-line"]):
+                t0 = time.monotonic()
+                p_ex_re = run_cli_raw(bin_path, sock, ["expect", "qa", "[unclosed", "--mode", "regex", "--timeout-ms", "2000"] + extra)
+                elapsed = time.monotonic() - t0
+                assert p_ex_re.returncode == 2 and elapsed < 0.5, f"rc={p_ex_re.returncode} elapsed={elapsed} out={p_ex_re.stdout}"
+                assert json.loads(p_ex_re.stdout)["error"] == "parse_error"
+
+            # #1 Pre-buffered expect --anchor-line against ALL 4 exact prompt variants!
+            prompt_cases = [
+                b"root@dev:~#",
+                b"root@dev:~# ",
+                b"root@dev:~#   \t",
+                b"root@dev:~#   \t\r\n",
+            ]
+            for idx, pbytes in enumerate(prompt_cases):
+                run_cli(bin_path, sock, ["control", "qa", "--flush-rx"])
+                os.write(mfd, pbytes)
+                time.sleep(0.03)
+                res = run_cli(bin_path, sock, ["expect", "qa", "#", "--anchor-line", "--timeout-ms", "300"])
+                assert res["ok"] is True and res["matched"] is True, f"Case {idx} ({pbytes!r}) failed: {res}"
+
+            # Non-prompt lines containing '#' must NOT match --anchor-line
+            run_cli(bin_path, sock, ["control", "qa", "--flush-rx"])
+            os.write(mfd, b'echo "#fake"\r\n# comment line\r\nBooting kernel #1...\r\n')
+            time.sleep(0.03)
+            res_no = run_cli(bin_path, sock, ["expect", "qa", "#", "--anchor-line", "--timeout-ms", "120"])
+            assert res_no["ok"] is True and res_no["matched"] is False, f"False match on non-prompt: {res_no}"
+
+            # #2 Batch: 65 steps succeeds; 257 steps is REJECTED before execution with limit_exceeded (exit 1)
+            steps_65 = json.dumps([{"op": "sleep", "ms": 0}] * 65)
+            r65 = run_cli(bin_path, sock, ["batch", "-"], stdin_data=steps_65)
+            assert r65["ok"] is True and r65["all_ok"] is True and r65["executed"] == 65
+
+            steps_257 = json.dumps([{"op": "sleep", "ms": 0}] * 257)
+            p257 = run_cli_raw(bin_path, sock, ["batch", "-"], stdin_data=steps_257)
+            assert p257.returncode == 1, f"Expected rc=1 for oversized batch, got {p257.returncode}: {p257.stdout}"
+            j257 = json.loads(p257.stdout)
+            assert j257["ok"] is False and j257["error"] == "limit_exceeded" and j257["max_steps"] == 256 and j257["received"] == 257
+
+            # #6 Safe daemon lifecycle: status shows pid & active_sessions; restart without --force refuses
+            st = run_cli(bin_path, sock, ["daemon", "status"])
+            assert st["ok"] is True and st["running"] is True and st["pid"] > 0 and st["active_sessions"] == 1
+            p_rst_refuse = run_cli_raw(bin_path, sock, ["daemon", "restart"])
+            assert p_rst_refuse.returncode == 1
+            j_ref = json.loads(p_rst_refuse.stdout)
+            assert j_ref["ok"] is False and j_ref["error"] == "busy" and j_ref["active_sessions"] == 1
+            # Verify session survived untouched!
+            assert run_cli(bin_path, sock, ["sessions"])["count"] == 1
+
+            # Close session, then safe restart succeeds!
+            assert run_cli(bin_path, sock, ["close", "qa"])["ok"] is True
+            r_rst = run_cli(bin_path, sock, ["daemon", "restart"])
+            assert r_rst["ok"] is True and r_rst["restarted"] is True
+
+            # #4 daemon stop when running -> JSON + exit 0
+            p_stop1 = run_cli_raw(bin_path, sock, ["daemon", "stop"])
+            assert p_stop1.returncode == 0
+            j_stop1 = json.loads(p_stop1.stdout)
+            assert j_stop1["ok"] is True and j_stop1["stopped"] is True and j_stop1["was_running"] is True
+        finally:
+            os.close(mfd)
+            os.close(sfd)
+    print("[PASS] test_v104_qa_sweep (anchor-line x4, batch limit, regex parse_error, daemon JSON/restart, exit codes)")
+
+
 if __name__ == "__main__":
     binary = sys.argv[1] if len(sys.argv) > 1 else "./build/uartx"
     test_subcommand_help_and_unknown_flags(binary)
     test_cli_and_daemon(binary)
     test_mcp_server(binary)
     test_v103_qa_regressions(binary)
+    test_v104_qa_sweep(binary)
     print("ALL END-TO-END TESTS PASSED!")

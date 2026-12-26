@@ -46,8 +46,8 @@ static void print_usage(void) {
         "  search <id> <pat>  Search buffered history (--mode literal|regex|glob)\n"
         "  control <id>       Set DTR/RTS, send BREAK, flush RX/TX, or reset\n"
         "  reset <id> <prof>  Run a hardware reset/bootloader profile\n"
-        "  batch <file|->     Execute multi-step JSON batch (multiline & array OK)\n"
-        "  daemon [status|stop]  Run, check status/version, or stop daemon\n"
+        "  batch <file|->     Execute multi-step JSON batch (up to 256 steps)\n"
+        "  daemon [cmd]       Manage daemon (status | stop | restart [--force])\n"
         "  mcp [--daemon]     Run the MCP (2026-07-28 + 2025-11-25) stdio server\n"
         "  version            Print version and exit\n"
         "\n"
@@ -122,7 +122,7 @@ static void print_subcommand_help(const char *cmd) {
         {"batch",    "Usage: uartx batch <json_file_or_->\n"
                      "  Execute JSON {\"steps\":[...]} or [...] atomically with per-step ACKs.\n"
                      "  Supports multiline JSON and reports exact line/col on syntax errors.\n"},
-        {"daemon",   "Usage: uartx daemon [status|stop]\n  Run daemon, check status/version mismatch, or stop running daemon.\n"},
+        {"daemon",   "Usage: uartx daemon [status|stop|restart [--force]]\n  Run daemon, inspect status/version, stop (JSON), or restart safely (--force overrides active sessions).\n"},
         {"mcp",      "Usage: uartx mcp [--daemon]\n  Run MCP 2026-07-28 + 2025-11-25 stdio server (--daemon shares CLI sessions).\n"}
     };
     for (size_t i = 0u; i < sizeof(k_help) / sizeof(k_help[0]); i++) {
@@ -154,6 +154,41 @@ static bool parse_bool_flag(const char *s, bool *out) {
     return false;
 }
 
+static bool parse_u64_flag(const char *s, uint64_t *out) {
+    if (s == NULL || s[0] == '\0' || s[0] == '-' || s[0] == '+') return false;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (end == NULL || *end != '\0') return false;
+    *out = (uint64_t)v;
+    return true;
+}
+
+/*
+ * Consistent CLI exit code contract:
+ *   0 = success (ok:true, and for batch all_ok:true)
+ *   2 = usage, argument, or parse error (invalid_argument / parse_error)
+ *   1 = operational / runtime error (not_found, busy, io_error, limit_exceeded, batch all_ok:false, etc.)
+ */
+static int cli_exit_code_from_doc(const uartx_json_val_t *doc) {
+    if (doc == NULL) return 1;
+    if (!uartx_json_get_bool(doc, "ok", false)) {
+        const char *e = uartx_json_get_str(doc, "error", "");
+        if (strcmp(e, "invalid_argument") == 0 || strcmp(e, "parse_error") == 0) return 2;
+        return 1;
+    }
+    const uartx_json_val_t *all_ok = uartx_json_obj_get(doc, "all_ok");
+    if (all_ok != NULL && all_ok->type == UARTX_JSON_BOOL && !all_ok->as.b) return 1;
+    return 0;
+}
+
+static int cli_exit_code_from_json(const char *json, size_t len) {
+    uartx_json_val_t *doc = NULL;
+    if (uartx_json_parse(json, len, &doc) != UARTX_OK) return 1;
+    int rc = cli_exit_code_from_doc(doc);
+    uartx_json_free(doc);
+    return rc;
+}
+
 static int run_ipc_json(const char *sock, const uartx_strbuf_t *req) {
     uartx_strbuf_t resp;
     uartx_sb_init(&resp);
@@ -164,8 +199,9 @@ static int run_ipc_json(const char *sock, const uartx_strbuf_t *req) {
         return 1;
     }
     fprintf(stdout, "%.*s\n", (int)resp.len, resp.data != NULL ? resp.data : "{}");
+    int rc = cli_exit_code_from_json(resp.data != NULL ? resp.data : "{}", resp.len);
     uartx_sb_free(&resp);
-    return 0;
+    return rc;
 }
 
 static int cmd_discover(void) {
@@ -188,7 +224,7 @@ static int cmd_open(const char *sock, int argc, char **argv) {
     uartx_sb_append_json_cstr(&req, argv[0]);
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--baud") == 0 && i + 1 < argc) {
-            uartx_sb_append_str(&req, ",\"baud\":"); uartx_sb_append_str(&req, argv[++i]);
+            uint64_t nv = 0u; if (!parse_u64_flag(argv[++i], &nv)) { uartx_sb_free(&req); return emit_cli_arg_err("open", argv[i]); } uartx_sb_append_str(&req, ",\"baud\":"); uartx_sb_append_u64(&req, nv);
         } else if (strcmp(argv[i], "--id") == 0 && i + 1 < argc) {
             uartx_sb_append_str(&req, ",\"session_id\":"); uartx_sb_append_json_cstr(&req, argv[++i]);
         } else if (strcmp(argv[i], "--parity") == 0 && i + 1 < argc) {
@@ -232,9 +268,9 @@ static int cmd_send(const char *sock, int argc, char **argv) {
             uartx_sb_append_str(&req, ",\"eol\":"); uartx_sb_append_json_cstr(&req, ev);
         }
         } else if (strcmp(argv[i], "--read-ms") == 0 && i + 1 < argc) {
-            uartx_sb_append_str(&req, ",\"read_ms\":"); uartx_sb_append_str(&req, argv[++i]);
+            uint64_t nv = 0u; if (!parse_u64_flag(argv[++i], &nv)) { uartx_sb_free(&req); return emit_cli_arg_err("send", argv[i]); } uartx_sb_append_str(&req, ",\"read_ms\":"); uartx_sb_append_u64(&req, nv);
         } else if (strcmp(argv[i], "--idle-ms") == 0 && i + 1 < argc) {
-            uartx_sb_append_str(&req, ",\"idle_ms\":"); uartx_sb_append_str(&req, argv[++i]);
+            uint64_t nv = 0u; if (!parse_u64_flag(argv[++i], &nv)) { uartx_sb_free(&req); return emit_cli_arg_err("send", argv[i]); } uartx_sb_append_str(&req, ",\"idle_ms\":"); uartx_sb_append_u64(&req, nv);
         } else if (strcmp(argv[i], "--at-tail") == 0) {
             uartx_sb_append_str(&req, ",\"at_tail\":true");
         } else {
@@ -256,11 +292,11 @@ static int cmd_read(const char *sock, int argc, char **argv) {
     uartx_sb_append_json_cstr(&req, argv[0]);
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) {
-            uartx_sb_append_str(&req, ",\"timeout_ms\":"); uartx_sb_append_str(&req, argv[++i]);
+            uint64_t nv = 0u; if (!parse_u64_flag(argv[++i], &nv)) { uartx_sb_free(&req); return emit_cli_arg_err("read", argv[i]); } uartx_sb_append_str(&req, ",\"timeout_ms\":"); uartx_sb_append_u64(&req, nv);
         } else if (strcmp(argv[i], "--idle-ms") == 0 && i + 1 < argc) {
-            uartx_sb_append_str(&req, ",\"idle_ms\":"); uartx_sb_append_str(&req, argv[++i]);
+            uint64_t nv = 0u; if (!parse_u64_flag(argv[++i], &nv)) { uartx_sb_free(&req); return emit_cli_arg_err("send", argv[i]); } uartx_sb_append_str(&req, ",\"idle_ms\":"); uartx_sb_append_u64(&req, nv);
         } else if (strcmp(argv[i], "--cursor") == 0 && i + 1 < argc) {
-            uartx_sb_append_str(&req, ",\"cursor\":"); uartx_sb_append_str(&req, argv[++i]);
+            uint64_t nv = 0u; if (!parse_u64_flag(argv[++i], &nv)) { uartx_sb_free(&req); return emit_cli_arg_err("read", argv[i]); } uartx_sb_append_str(&req, ",\"cursor\":"); uartx_sb_append_u64(&req, nv);
         } else if (strcmp(argv[i], "--enc") == 0 && i + 1 < argc) {
             uartx_sb_append_str(&req, ",\"encoding\":"); uartx_sb_append_json_cstr(&req, argv[++i]);
         } else if (strcmp(argv[i], "--peek") == 0) {
@@ -318,10 +354,10 @@ static int tail_parse_args(int argc, char **argv, tail_opts_t *o) {
     o->idle_ms = 0u;
     o->enc = "utf8";
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--bytes") == 0 && i + 1 < argc) o->bytes = strtoull(argv[++i], NULL, 10);
+        if (strcmp(argv[i], "--bytes") == 0 && i + 1 < argc) { if (!parse_u64_flag(argv[++i], &o->bytes)) return emit_cli_arg_err("tail", argv[i]); }
         else if (strcmp(argv[i], "--follow") == 0 || strcmp(argv[i], "-f") == 0) o->follow = true;
-        else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) o->timeout_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--idle-ms") == 0 && i + 1 < argc) o->idle_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) { uint64_t nv = 0u; if (!parse_u64_flag(argv[++i], &nv)) return emit_cli_arg_err("tail", argv[i]); o->timeout_ms = (uint32_t)nv; }
+        else if (strcmp(argv[i], "--idle-ms") == 0 && i + 1 < argc) { uint64_t nv = 0u; if (!parse_u64_flag(argv[++i], &nv)) return emit_cli_arg_err("tail", argv[i]); o->idle_ms = (uint32_t)nv; }
         else if (strcmp(argv[i], "--enc") == 0 && i + 1 < argc) o->enc = argv[++i];
         else if (strcmp(argv[i], "--raw") == 0) o->strip_ansi = false;
         else if (strcmp(argv[i], "--json") == 0) o->json_mode = true;
@@ -404,8 +440,9 @@ static int cmd_tail(const char *sock, int argc, char **argv) {
     }
     if (!uartx_json_get_bool(doc, "ok", false)) {
         fprintf(stdout, "%.*s\n", (int)resp.len, resp.data);
+        int erc = cli_exit_code_from_doc(doc);
         uartx_json_free(doc); uartx_sb_free(&req); uartx_sb_free(&resp);
-        return 1;
+        return erc;
     }
     uint64_t cur = uartx_json_get_u64(doc, "next_cursor", 0u);
     tail_emit_chunk(doc, o.json_mode);
@@ -437,7 +474,7 @@ static int cmd_expect(const char *sock, int argc, char **argv) {
         } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
             uartx_sb_append_str(&req, ",\"mode\":"); uartx_sb_append_json_cstr(&req, argv[++i]);
         } else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) {
-            uartx_sb_append_str(&req, ",\"timeout_ms\":"); uartx_sb_append_str(&req, argv[++i]);
+            uint64_t nv = 0u; if (!parse_u64_flag(argv[++i], &nv)) { uartx_sb_free(&req); return emit_cli_arg_err("read", argv[i]); } uartx_sb_append_str(&req, ",\"timeout_ms\":"); uartx_sb_append_u64(&req, nv);
         } else if (strcmp(argv[i], "--skip-echo") == 0) {
             uartx_sb_append_str(&req, ",\"skip_echo\":true");
         } else if (strcmp(argv[i], "--anchor-line") == 0) {
@@ -467,7 +504,7 @@ static int cmd_search(const char *sock, int argc, char **argv) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
             uartx_sb_append_str(&req, ",\"mode\":"); uartx_sb_append_json_cstr(&req, argv[++i]);
         } else if (strcmp(argv[i], "--max-hits") == 0 && i + 1 < argc) {
-            uartx_sb_append_str(&req, ",\"max_hits\":"); uartx_sb_append_str(&req, argv[++i]);
+            uint64_t nv = 0u; if (!parse_u64_flag(argv[++i], &nv)) { uartx_sb_free(&req); return emit_cli_arg_err("search", argv[i]); } uartx_sb_append_str(&req, ",\"max_hits\":"); uartx_sb_append_u64(&req, nv);
         } else {
             uartx_sb_free(&req);
             return emit_cli_arg_err("search", argv[i]);
@@ -555,7 +592,7 @@ static int cmd_batch(const char *sock, int argc, char **argv) {
         fprintf(stdout, "%s\n", err_sb.data != NULL ? err_sb.data : "{}");
         uartx_sb_free(&err_sb);
         uartx_sb_free(&body);
-        return 1;
+        return 2;
     }
 
     uartx_strbuf_t req;
@@ -606,6 +643,93 @@ static int dispatch_cli_session_cmd(const char *sock, const char *cmd, int rem, 
     return -1;
 }
 
+static int cmd_daemon(const char *sock, int rem, char **sub) {
+    if (rem >= 1 && strcmp(sub[0], "stop") == 0) {
+        uartx_err_t serr = uartx_ipc_stop(sock);
+        if (serr == UARTX_OK) {
+            fprintf(stdout, "{\"ok\":true,\"stopped\":true,\"was_running\":true}\n");
+            return 0;
+        }
+        if (serr == UARTX_ERR_DISCONNECTED) {
+            fprintf(stdout, "{\"ok\":true,\"stopped\":true,\"was_running\":false}\n");
+            return 0;
+        }
+        fprintf(stdout, "{\"ok\":false,\"error\":\"%s\"}\n", uartx_err_str(serr));
+        return 1;
+    }
+    if (rem >= 1 && strcmp(sub[0], "status") == 0) {
+        uartx_strbuf_t resp;
+        uartx_sb_init(&resp);
+        uartx_err_t perr = uartx_ipc_call(sock, "{\"op\":\"ping\"}", 13u, &resp, false);
+        if (perr != UARTX_OK) {
+            fprintf(stdout, "{\"ok\":true,\"running\":false,\"cli_version\":\"" UARTX_VERSION "\"}\n");
+            uartx_sb_free(&resp);
+            return 0;
+        }
+        uartx_json_val_t *pdoc = NULL;
+        const char *dver = "unknown";
+        uint64_t pid = 0u, active = 0u;
+        if (uartx_json_parse(resp.data, resp.len, &pdoc) == UARTX_OK) {
+            dver = uartx_json_get_str(pdoc, "version", "unknown");
+            pid = uartx_json_get_u64(pdoc, "pid", 0u);
+            active = uartx_json_get_u64(pdoc, "active_sessions", 0u);
+        }
+        bool mismatch = (strcmp(dver, UARTX_VERSION) != 0);
+        fprintf(stdout, "{\"ok\":true,\"running\":true,\"pid\":%llu,\"active_sessions\":%llu,"
+                "\"cli_version\":\"" UARTX_VERSION "\",\"daemon_version\":\"%s\",\"version_mismatch\":%s",
+                (unsigned long long)pid, (unsigned long long)active, dver, mismatch ? "true" : "false");
+        if (mismatch) {
+            fprintf(stdout, ",\"hint\":\"daemon version differs from CLI; run 'uartx daemon restart' when active sessions are closed (or --force)\"");
+        }
+        fprintf(stdout, "}\n");
+        if (pdoc != NULL) uartx_json_free(pdoc);
+        uartx_sb_free(&resp);
+        return 0;
+    }
+    if (rem >= 1 && strcmp(sub[0], "restart") == 0) {
+        bool force = false;
+        for (int i = 1; i < rem; i++) {
+            if (strcmp(sub[i], "--force") == 0) force = true;
+            else return emit_cli_arg_err("daemon", sub[i]);
+        }
+        uartx_strbuf_t resp;
+        uartx_sb_init(&resp);
+        const char *prev_ver = "none";
+        char prev_buf[64];
+        prev_buf[0] = '\0';
+        if (uartx_ipc_call(sock, "{\"op\":\"ping\"}", 13u, &resp, false) == UARTX_OK) {
+            uartx_json_val_t *pdoc = NULL;
+            uint64_t active = 0u;
+            if (uartx_json_parse(resp.data, resp.len, &pdoc) == UARTX_OK) {
+                snprintf(prev_buf, sizeof(prev_buf), "%s", uartx_json_get_str(pdoc, "version", "unknown"));
+                prev_ver = prev_buf;
+                active = uartx_json_get_u64(pdoc, "active_sessions", 0u);
+                uartx_json_free(pdoc);
+            }
+            if (active > 0u && !force) {
+                fprintf(stdout, "{\"ok\":false,\"error\":\"busy\",\"detail\":\"active_sessions_present\","
+                        "\"active_sessions\":%llu,\"hint\":\"close active sessions first or pass --force\"}\n",
+                        (unsigned long long)active);
+                uartx_sb_free(&resp);
+                return 1;
+            }
+            (void)uartx_ipc_stop(sock);
+            uartx_sleep_ms(50u);
+        }
+        uartx_sb_clear(&resp);
+        uartx_err_t serr = uartx_ipc_call(sock, "{\"op\":\"ping\"}", 13u, &resp, true);
+        uartx_sb_free(&resp);
+        if (serr != UARTX_OK) {
+            fprintf(stdout, "{\"ok\":false,\"error\":\"%s\"}\n", uartx_err_str(serr));
+            return 1;
+        }
+        fprintf(stdout, "{\"ok\":true,\"restarted\":true,\"previous_version\":\"%s\",\"cli_version\":\"" UARTX_VERSION "\"}\n", prev_ver);
+        return 0;
+    }
+    if (rem >= 1) return emit_cli_arg_err("daemon", sub[0]);
+    return uartx_daemon_run(sock) == UARTX_OK ? 0 : 1;
+}
+
 static int dispatch_cli_sys_cmd(const char *sock, const char *cmd, int rem, char **sub) {
     if (strcmp(cmd, "discover") == 0) return cmd_discover();
     if (strcmp(cmd, "sessions") == 0) return cmd_simple_op(sock, "sessions", NULL);
@@ -613,32 +737,7 @@ static int dispatch_cli_sys_cmd(const char *sock, const char *cmd, int rem, char
         if (rem < 1) return emit_cli_arg_err("close", "requires <session_id>");
         return cmd_simple_op(sock, "close", sub[0]);
     }
-    if (strcmp(cmd, "daemon") == 0) {
-        if (rem >= 1 && strcmp(sub[0], "stop") == 0) return uartx_ipc_stop(sock) == UARTX_OK ? 0 : 1;
-        if (rem >= 1 && strcmp(sub[0], "status") == 0) {
-            uartx_strbuf_t resp;
-            uartx_sb_init(&resp);
-            uartx_err_t perr = uartx_ipc_call(sock, "{\"op\":\"ping\"}", 13u, &resp, false);
-            if (perr != UARTX_OK) {
-                fprintf(stdout, "{\"ok\":true,\"running\":false,\"cli_version\":\"" UARTX_VERSION "\"}\n");
-                uartx_sb_free(&resp);
-                return 0;
-            }
-            uartx_json_val_t *pdoc = NULL;
-            const char *dver = "unknown";
-            if (uartx_json_parse(resp.data, resp.len, &pdoc) == UARTX_OK) {
-                dver = uartx_json_get_str(pdoc, "version", "unknown");
-            }
-            bool mismatch = (strcmp(dver, UARTX_VERSION) != 0);
-            fprintf(stdout, "{\"ok\":true,\"running\":true,\"cli_version\":\"" UARTX_VERSION
-                    "\",\"daemon_version\":\"%s\",\"version_mismatch\":%s}\n",
-                    dver, mismatch ? "true" : "false");
-            if (pdoc != NULL) uartx_json_free(pdoc);
-            uartx_sb_free(&resp);
-            return 0;
-        }
-        return uartx_daemon_run(sock) == UARTX_OK ? 0 : 1;
-    }
+    if (strcmp(cmd, "daemon") == 0) return cmd_daemon(sock, rem, sub);
     if (strcmp(cmd, "mcp") == 0) {
         return uartx_mcp_serve(sock, rem >= 1 && strcmp(sub[0], "--daemon") == 0) == UARTX_OK ? 0 : 1;
     }

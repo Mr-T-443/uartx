@@ -343,8 +343,8 @@ static int compute_echo_skip(const uint8_t *rx, size_t rx_len,
     return 1;
 }
 
-static bool match_line_anchored(const uint8_t *line, size_t trimmed_len,
-                                const uartx_expect_opts_t *opts, uartx_match_result_t *mr) {
+static uartx_err_t match_line_anchored(const uint8_t *line, size_t trimmed_len,
+                                       const uartx_expect_opts_t *opts, uartx_match_result_t *mr) {
     for (size_t i = 0u; i < opts->num_patterns; i++) {
         const uartx_pattern_t *pat = &opts->patterns[i];
         if (pat->mode == UARTX_MATCH_LITERAL && !pat->case_insensitive) {
@@ -354,31 +354,31 @@ static bool match_line_anchored(const uint8_t *line, size_t trimmed_len,
                 mr->pattern_index = i;
                 mr->match_start = trimmed_len - pat->pattern_len;
                 mr->match_end = trimmed_len;
-                return true;
+                return UARTX_OK;
             }
             continue;
         }
         size_t off = 0u;
         while (off < trimmed_len) {
             uartx_match_result_t cur;
-            if (uartx_match_any(line + off, trimmed_len - off, pat, 1u, &cur) != UARTX_OK || !cur.matched) {
-                break;
-            }
+            uartx_err_t merr = uartx_match_any(line + off, trimmed_len - off, pat, 1u, &cur);
+            if (merr != UARTX_OK) return merr;
+            if (!cur.matched) break;
             if (off + cur.match_end == trimmed_len) {
                 mr->matched = true;
                 mr->pattern_index = i;
                 mr->match_start = off + cur.match_start;
                 mr->match_end = trimmed_len;
-                return true;
+                return UARTX_OK;
             }
             off += (cur.match_end > 0u) ? cur.match_end : 1u;
         }
     }
-    return false;
+    return UARTX_OK;
 }
 
-static bool match_at_line_start(const uint8_t *buf, size_t len, size_t search_off,
-                                const uartx_expect_opts_t *opts, uartx_match_result_t *mr) {
+static uartx_err_t match_prompt_anchored(const uint8_t *buf, size_t len, size_t search_off,
+                                         const uartx_expect_opts_t *opts, uartx_match_result_t *mr) {
     size_t pos = search_off;
     while (pos <= len) {
         const uint8_t *nl = (const uint8_t *)memchr(buf + pos, '\n', len - pos);
@@ -391,16 +391,20 @@ static bool match_at_line_start(const uint8_t *buf, size_t len, size_t search_of
         }
         uartx_match_result_t cur;
         memset(&cur, 0, sizeof(cur));
-        if (trimmed_len > 0u && match_line_anchored(buf + pos, trimmed_len, opts, &cur)) {
-            *mr = cur;
-            mr->match_start = pos + cur.match_start;
-            mr->match_end = pos + line_len;
-            return true;
+        if (trimmed_len > 0u) {
+            uartx_err_t merr = match_line_anchored(buf + pos, trimmed_len, opts, &cur);
+            if (merr != UARTX_OK) return merr;
+            if (cur.matched) {
+                *mr = cur;
+                mr->match_start = pos + cur.match_start;
+                mr->match_end = (nl != NULL) ? (line_end + 1u) : len;
+                return UARTX_OK;
+            }
         }
         if (nl == NULL) break;
         pos = line_end + 1u;
     }
-    return false;
+    return UARTX_OK;
 }
 
 uartx_err_t uartx_session_expect(uartx_session_t *s, const uartx_expect_opts_t *opts,
@@ -411,7 +415,7 @@ uartx_err_t uartx_session_expect(uartx_session_t *s, const uartx_expect_opts_t *
     memset(out_meta, 0, sizeof(*out_meta));
     uint64_t start = uartx_now_ms();
     uartx_session_drain_rx(s);
-    uint64_t base_cursor = opts->from_cursor ? opts->cursor : uartx_rb_head_cursor(&s->rx_buf);
+    uint64_t base_cursor = opts->at_tail ? uartx_rb_head_cursor(&s->rx_buf) : (opts->from_cursor ? opts->cursor : s->default_cursor);
 
     if (opts->send_data != NULL && opts->send_len > 0u) {
         size_t sent = 0u;
@@ -437,7 +441,9 @@ uartx_err_t uartx_session_expect(uartx_session_t *s, const uartx_expect_opts_t *
         }
         if (ready_to_match && got > echo_skip) {
             if (opts->anchor_line) {
-                if (match_at_line_start(buf, got, echo_skip, opts, &mr)) {
+                uartx_err_t merr = match_prompt_anchored(buf, got, echo_skip, opts, &mr);
+                if (merr != UARTX_OK) { free(buf); return merr; }
+                if (mr.matched) {
                     got = mr.match_end;
                     break;
                 }
